@@ -21,7 +21,7 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 
 PROTOCOL_MAJOR = 1
-PROTOCOL_MINOR = 0
+PROTOCOL_MINOR = 1             # v1.1:新增 UDP 传输层 + CC107 bit4(纯新增,design §12.9)
 ALIVE_TIMEOUT_MS = 3000        # 存活集缺席 3 秒(3 个周期)判离线(§5.3)
 
 CH_CMD = 0x0F                  # 通道 16(0 起)
@@ -49,7 +49,8 @@ CC_FEATURE = 107               # feature 掩码
 FEATURE_MONITOR = 1 << 0       # bit0 实时监听(GS Wavetable 直通)
 FEATURE_AUDITION = 1 << 1      # bit1 试听
 FEATURE_BPM_SYNC = 1 << 2      # bit2 BPM 同步
-FEATURE_KNOWN_MASK = (FEATURE_MONITOR | FEATURE_AUDITION | FEATURE_BPM_SYNC)
+FEATURE_UDP = 1 << 4           # bit4 支持 UDP 传输(v1.1 新增,protocol.md §9.5)
+FEATURE_KNOWN_MASK = (FEATURE_MONITOR | FEATURE_AUDITION | FEATURE_BPM_SYNC | FEATURE_UDP)
 
 # 标准通道模式(protocol.md §1:不属于「未知 CC 忽略」)
 CC_ALL_NOTES_OFF = 123

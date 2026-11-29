@@ -226,6 +226,22 @@ class MidiIn:
             self.handle = None
             self._callback = None
 
+    def invalidate(self) -> None:
+        """USB 重枚举后的句柄失效处理(design.md §12.1-R9):尽力 close(rc 忽略,
+        MIM_CLOSE 回调可能永不到达)并强制 handle=None,让健康校验判定僵死句柄
+        为「未打开」,下一 tick 按名称重开。仅 Qt 定时器线程调用。"""
+        if self.handle is not None:
+            try:
+                _winmm.midiInReset(self.handle)
+            except OSError:
+                pass
+            try:
+                _winmm.midiInClose(self.handle)
+            except OSError:
+                pass
+            self.handle = None
+            self._callback = None
+
 
 class MidiOut:
     """midiOut 封装(向手机回发状态 / GS Wavetable 试听与监听)。"""

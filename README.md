@@ -30,13 +30,51 @@ python companion.py --smoke    # 离屏装配冒烟(不打开 MIDI 设备,内部
 (协议编解码/心跳握手)+ `smf.py`(SMF 编解码,缝合 montyroll 0.5.0,MIT)
 + `winmm.py`(WinMM ctypes 底座)+ `roll.py`(卷帘控件)+ `app.py`(主窗口装配)。
 
-## 快捷键与操作(偏离行业惯例处,务必留意)
+## 快捷键与操作(X Studio 对齐,dev 12.5;偏离行业惯例处务必留意)
 
-- **空格 = 休止/空推进**(有意偏离行业「空格=播放」;本工具休止是高频操作),
+- **空格 = 休止/空推进**(有意偏离 X Studio「空格=播放」;本工具休止是高频操作),
   **试听 = Enter**;
-- 撤销 = Backspace 或 Ctrl+Z,重做 = Ctrl+Y / Ctrl+Shift+Z;Delete = 删除选中;
+- **1-6 = 切网格**(索引 0/1/3/5/7/9 = 1/4、1/8、1/16、1/32、1/64、1/128 音符;
+  与 X Studio 直分档语义一致,**~ = 吸附开关**,Alt 拖动 = 临时不吸附);
+- **Ctrl+Z = 撤销,Ctrl+Y / Ctrl+Shift+Z = 重做,Ctrl+N/O/S = 新建/打开/保存**;
+- **Backspace / Delete = 删除选中**(Backspace 不再兼任撤销——对齐 X Studio);
+- **Shift+↑/↓ 或 Ctrl+↑/↓ = 选中音符/编辑行升八度降八度**;
+- F1 / F2 = 选择工具 / 画笔工具;
 - 左键空白 = 定位光标,右键音符 = 删除,滚轮 = 横移,Shift+滚轮 = 纵移,
-  Ctrl+滚轮 = 指针锚点缩放;1/2 = 选择/画笔工具。
+  Ctrl+滚轮 = 指针锚点缩放;右侧/底部滚动条与键盘列全部随视口联动。
+
+网格标签为**音符时值命名**(design 12.5):下拉显示 1/4 音符、1/8 音符、1/3 三连…
+手机端显示对应短式(1/4、1/8、1/3…);默认档 = **1/8 音符**(索引 1)。
+
+## WiFi/局域网连接(v1.1,MCX-UDP)
+
+无 USB 时,同一 WiFi/热点/局域网下手机可经 UDP 自动发现并连接本程序
+(端口 **UDP 50052**,协议见 docs/protocol.md §9;USB 在线时恒走 USB)。
+状态栏右侧显示本机候选 IP 全列表、对端地址与丢包估计。
+
+**防火墙放行(需管理员;exe 首次监听会弹 Windows 防火墙提示,点「允许」即可;
+若点了拒绝,UDP 会静默全断,用下面的命令补放行)**:
+
+```text
+netsh advfirewall firewall add rule name="MidiCompanion UDP" dir=in action=allow protocol=UDP localport=50052 profile=any
+```
+
+状态栏出现「⚠60s 无包:检查防火墙/同网」提示时,先查上面这条规则,再确认手机
+与电脑处于同一网段(热点/AP 客户端隔离场景广播与直连均不可达,只能换网)。
+
+## 打包(R8,exe 分发)
+
+```bat
+build_exe.bat   :: 一键构建;产物 dist\companion\companion.exe(onedir,约 103 MB)
+```
+
+- PyInstaller `--onedir --windowed --icon assets\companion.ico`;图标由手机 app
+  PNG 生成(`assets\make_ico.py`,Pillow 仅开发依赖,不进 requirements.txt);
+- **onedir 形态**:exe 与 `_internal\` 必须一起移动;产物可整目录搬走,
+  日志/工程/导出跟随 exe 所在目录(v1.1 冻结感知,design 12.7-1);
+- 未签名产物可能被 **SmartScreen/杀软**拦截(未验证风险,如实标注):
+  首次运行选「仍要运行」或为 exe 添加排除项;
+- `companion.exe --selftest` 退出码 0 = 自测通过(与源码同套断言)。
 
 ## 导出与工程的落盘位置(本机安全钩子约束)
 
@@ -59,9 +97,11 @@ Android USB-MIDI 管道——X Studio 实测)。在无多客户端红利的老 W
 ## 协议与设计文档
 
 - [docs/protocol.md](docs/protocol.md):TinyMidiKeys ↔ MidiCompanion 控制协议规范
-  (spec_version 1.0;手机↔电脑命令通道 ch16,CC102-119 私有号段,版本握手 + feature
-  掩码能力协商)
-- [docs/design.md](docs/design.md):TinyMidiKeys + MidiCompanion 架构设计 v1.0
+  (spec_version 1.1;手机↔电脑命令通道 ch16,CC102-119 私有号段,版本握手 + feature
+  掩码能力协商,§9 MCX-UDP 传输层)
+- [docs/design.md](docs/design.md):TinyMidiKeys + MidiCompanion 架构设计(v2 迭代规格 §12)
+- [docs/research/](docs/research/):数字简谱导出调研(jianpu-export.md)、
+  LMMS 二次开发评估(lmms-evaluation.md)、蓝牙 BLE-MIDI 结论见 design §12.6
 
 协议文档在 TinyMidiKeys 仓库 `docs/` 各存一份,**同步维护,协议变更须两仓同时
 修订**(变更铁律见 protocol.md 头部)。
@@ -69,5 +109,6 @@ Android USB-MIDI 管道——X Studio 实测)。在无多客户端红利的老 W
 ## 独立版本说明
 
 本仓库与 TinyMidiKeys(安卓端)是**两个独立 git 仓库、独立版本号**:不做
-monorepo,不做版本绑死,两端靠协议版本握手各自演进。当前代码版本 **v1.0.0**
-(`companion.py` APP_VERSION;协议 v1.0,配套发布基线)。
+monorepo,不做版本绑死,两端靠协议版本握手各自演进。当前代码版本 **v1.1.0**
+(`companion.py` APP_VERSION;协议 v1.1 = v1.0 + UDP 传输层 + CC107 bit4,
+纯 MINOR 增量,与旧手机端互通不破坏)。

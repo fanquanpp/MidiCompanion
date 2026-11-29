@@ -18,7 +18,15 @@ from __future__ import annotations
 
 PPQ = 480                                   # 音符存储分辨率(tick / 四分音符)
 GRIDS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)  # 1/x 四分音符,档位索引 0-9
-DEFAULT_GRID_INDEX = 5                      # 默认档 1/8
+DEFAULT_GRID_INDEX = 1                      # v2 默认档 = "1/8 音符"(240 tick;X Studio
+                                            # 工具栏默认 1/8,design.md §12.5;档位索引与
+                                            # CC112/CC102 取值域一字不动,仅标签换语义)
+# 音符时值命名表(design.md §12.5:两端同源一表;直分档音符分母 = 4×GRIDS 值,
+# 三连档按每拍 1/x 记;手机 CommandLink.gridLabel 用短式,PC 下拉用长式)
+GRID_LABEL_SHORT = ("1/4", "1/8", "1/3", "1/16", "1/6",
+                    "1/32", "1/12", "1/64", "1/24", "1/128")
+GRID_LABEL_LONG = ("1/4 音符", "1/8 音符", "1/3 三连", "1/16 音符", "1/6 三连",
+                   "1/32 音符", "1/12 三连", "1/64 音符", "1/24 三连", "1/128 音符")
 CHORD_WINDOW_MS = 90.0                      # 和弦窗口(design.md §6.2,定稿值)
 TIME_SIG = (4, 4)                           # 拍号固定 4/4(仅导出 meta 用)
 MIN_BPM, MAX_BPM, DEFAULT_BPM = 40, 239, 120

@@ -13,12 +13,14 @@ stops reading deadlocks the Android USB-MIDI pipe; measured with X Studio).
 from __future__ import annotations
 
 import queue
+import socket
 import smf
 import time
 
 import companion
 import engine as engine_mod
 import link as link_mod
+import udp_link
 import winmm
 from companion import (
     APP_VERSION,
@@ -32,19 +34,18 @@ from companion import (
 from engine import GRIDS
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QLabel,
     QMainWindow,
     QMessageBox,
-    QPushButton,
     QSpinBox,
+    QToolButton,
 )
 
-from roll import RollView
+from roll import RollPane
 
 DRAIN_MS = 16          # queue drain period (design.md section 3)
 HEARTBEAT_MS = 1000    # 1 Hz bundle (protocol.md section 4)
@@ -52,9 +53,53 @@ POLL_MS = 1000         # hotplug poll (protocol.md section 5.3)
 AUDITION_TICK_MS = 10
 AUDITION_TAIL_MS = 300
 
+TOOLBAR_QSS = """
+QToolBar { background: #23262B; border: none; padding: 5px 6px; spacing: 4px; }
+QToolButton { background: #2E3238; color: #C8CDD6; border: 1px solid #3A3F46;
+    border-radius: 4px; min-height: 28px; max-height: 28px; min-width: 52px;
+    padding: 0 10px; }
+QToolButton:hover { background: #3A4048; border-color: #5B8DEF; }
+QToolButton:pressed { background: #34528E; }
+QToolButton:checked { background: #34528E; border-color: #5B8DEF; color: #FFFFFF; }
+QToolButton:disabled { color: #6B7078; background: #26292E; border-color: #2E3238; }
+QComboBox, QSpinBox { background: #26292E; color: #C8CDD6; border: 1px solid #3A3F46;
+    border-radius: 4px; min-height: 26px; max-height: 26px; padding: 0 6px; }
+QComboBox:hover, QSpinBox:hover { border-color: #5B8DEF; }
+QComboBox QAbstractItemView { background: #26292E; color: #C8CDD6;
+    selection-background-color: #34528E; }
+QSpinBox::up-button, QSpinBox::down-button { width: 14px; }
+QLabel { color: #C8CDD6; }
+"""
+
+# window icon: dev tree keeps assets/companion.ico; the frozen exe gets a copy
+# next to it (build_exe.bat copies it into dist/companion/assets/)
+_ICON_CANDIDATES = (
+    "assets/companion.ico",
+    "companion.ico",
+)
+
 
 def _grid_label(index: int) -> str:
-    return f"1/{GRIDS[index]}"
+    """Toolbar long-form note-value label (design 12.5 table; data/protocol
+    index domain untouched)."""
+    return engine_mod.GRID_LABEL_LONG[index]
+
+
+def _find_icon() -> str | None:
+    import os
+    import sys
+    cands = []
+    if getattr(sys, "frozen", False):          # exe dir first (portable data dir)
+        cands.append(os.path.join(companion.BASE_DIR, "assets", "companion.ico"))
+        cands.append(os.path.join(companion.BASE_DIR, "companion.ico"))
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cands.append(os.path.join(meipass, "assets", "companion.ico"))
+    cands.extend(_ICON_CANDIDATES)
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
 
 
 class MidiIO:
@@ -68,26 +113,55 @@ class MidiIO:
         self.phone_out = winmm.MidiOut() if self.enabled else None
         self.gs_out = winmm.MidiOut() if self.enabled else None
         self.in_name = ""
+        self.phone_out_name = ""            # health-check anchor for re-enum (12.1-R9)
+        self.udp = None                     # UdpLink, wired by MainWindow (12.6)
         self.queue: "queue.Queue[tuple]" = queue.Queue()
         self._callback = None               # keep the MidiInProc reference alive
 
     # -- input (permanent holder) ------------------------------------------
 
     def poll_devices(self, preferred_in_id=None) -> None:
-        """Hotplug poll: open when a device appears, close when it vanishes.
-        While a device is present this never releases it (design.md section 1)."""
+        """Hotplug poll + health check (design 12.1-R9). No is_open early
+        return: a stale WinMM handle after USB re-enumeration (MIM_CLOSE never
+        delivered, user-measured) must be detected by validating the device
+        count/name list, then invalidated and reopened by name in the same
+        tick. Guardrail: with no devices present we only skip reopening (no
+        per-second log spam). While a device is present this never releases a
+        healthy handle (design.md section 1 permanent-holder discipline)."""
         if not self.enabled:
             return
-        num = winmm.midi_in_count()
+        names = winmm.midi_in_names()
+        num = len(names)
         if self.midi_in.is_open:
+            if num > 0 and self.in_name in names:
+                return                        # healthy: nothing to do (regression gate)
+            log_event(f"midiIn stale (re-enum?), in_name={self.in_name!r}")
+            old_name = self.in_name
+            self.midi_in.invalidate()         # best-effort close + handle=None
+            self.in_name = ""
+            if num <= 0:
+                self.on_device_change()
+                return                        # reopen guardrail: no device -> wait
+            dev_id = names.index(old_name) if old_name in names else 0
+            if preferred_in_id is not None and old_name not in names \
+                    and preferred_in_id < num:
+                dev_id = preferred_in_id
+            self.in_name = names[dev_id] if dev_id < num else "?"
+            self._callback = self._make_callback()
+            rc = self.midi_in.open(dev_id, self._callback)
+            if rc == 0:
+                log_event(f"midiIn reopened by name dev {dev_id} name {self.in_name!r}")
+            else:
+                log_event(f"midiIn reopen failed dev {dev_id}: {winmm.error_name(rc)}")
+                self.in_name = ""
+            self.on_device_change()
             return
         if num <= 0:
             return
         dev_id = preferred_in_id if preferred_in_id is not None else 0
-        names = winmm.midi_in_names()
-        if dev_id >= len(names):
+        if dev_id >= num:
             dev_id = 0
-        self.in_name = names[dev_id] if dev_id < len(names) else "?"
+        self.in_name = names[dev_id] if dev_id < num else "?"
         self._callback = self._make_callback()
         rc = self.midi_in.open(dev_id, self._callback)
         if rc == 0:
@@ -120,11 +194,20 @@ class MidiIO:
     # -- outputs -----------------------------------------------------------
 
     def attach_phone_out(self) -> bool:
-        """Open the phone's output direction (same device name as the input)."""
+        """Open / health-check the phone's output direction (design 12.1-R9-M2):
+        the midiOut handle belongs to the same replaced USB device instance as
+        the input, so a healthy check validates the recorded name against the
+        enumeration instead of trusting is_open; stale -> close + reopen by
+        name (same anchor as the input)."""
         if not self.enabled:
             return False
         if self.phone_out.is_open:
-            return True
+            names = winmm.midi_out_names()
+            if self.phone_out_name and self.phone_out_name in names:
+                return True                   # healthy
+            log_event(f"phone midiOut stale (re-enum?), name={self.phone_out_name!r}")
+            self.phone_out.close()
+            self.phone_out_name = ""
         if not self.in_name:
             return False
         names = winmm.midi_out_names()
@@ -142,14 +225,16 @@ class MidiIO:
             return False
         rc = self.phone_out.open(dev)
         if rc == 0:
+            self.phone_out_name = names[dev]
             log_event(f"phone midiOut opened dev {dev} name {names[dev]!r}")
             return True
         log_event(f"phone midiOut open failed dev {dev}: {winmm.error_name(rc)}")
         return False
 
     def open_gs(self) -> bool:
-        """Open the GS Wavetable synth (exclusive). One attempt per call; the
-        caller disables monitor on failure and never auto-retries."""
+        """Open the GS Wavetable synth (exclusive). One attempt per call; never
+        latched (12.4-2): every ensure_gs() retries once, so the user can
+        recover by closing the occupying program."""
         if not self.enabled:
             return False
         if self.gs_out.is_open:
@@ -166,15 +251,38 @@ class MidiIO:
         log_event(f"GS midiOut open failed: {winmm.error_name(rc)} (ALLOCATED=4)")
         return False
 
+    def ensure_gs(self) -> bool:
+        """Lazy-open wrapper (design 12.4-1): open_gs if not open yet, True if
+        the GS handle is usable afterwards. Used by monitor-ON and keyboard
+        preview so sound never silently no-ops on a closed synth."""
+        return self.open_gs()
+
     def send_phone(self, triples) -> int:
-        """Send short messages to the phone; returns the failure count."""
-        if not self.phone_out.is_open:
-            return len(triples)
-        fails = 0
-        for status, d1, d2 in triples:
-            if self.phone_out.send_short(status, d1, d2) != 0:
-                fails += 1
-        return fails
+        """PC->phone outbound with single-path arbitration (protocol.md 9.4):
+        a live USB midiOut session wins; otherwise an active UDP session (the
+        phone contacted us within 3 s) carries the bundle to its last source
+        address. Never both paths (double heartbeat would corrupt seq deltas)."""
+        triples = list(triples)
+        if self.phone_out.is_open:
+            fails = 0
+            for status, d1, d2 in triples:
+                if self.phone_out.send_short(status, d1, d2) != 0:
+                    fails += 1
+            return fails
+        if self.udp is not None and self.udp.has_session():
+            return self.udp.send_event(triples)
+        return len(triples)
+
+    def reopen_phone_out_by_name(self) -> bool:
+        """Heartbeat-failure self-heal (design 12.1-R9-M2): close the possibly
+        stale midiOut handle and reopen anchored on the input device name."""
+        if not self.enabled:
+            return False
+        if self.phone_out.is_open:
+            log_event(f"phone midiOut reopen by name (was {self.phone_out_name!r})")
+            self.phone_out.close()
+            self.phone_out_name = ""
+        return self.attach_phone_out()
 
     def send_gs(self, status: int, d1: int, d2: int) -> None:
         if self.gs_out is not None and self.gs_out.is_open:
@@ -195,7 +303,16 @@ class MidiIO:
 
 
 class Audition:
-    """From-the-top playback of committed notes via the GS synth (Enter)."""
+    """From-the-top playback of committed notes via the GS synth (Enter).
+
+    v2 (design 12.4-3a/b): audition lives on channel 2 (0x91/0x81) so it can
+    never be cut short by monitor-throughput NoteOffs of the same pitch on the
+    phone's own channel; stop() clears only ch2 - it must not send a global
+    All-Notes-Off, which would kill monitor-throughput sustained notes on the
+    phone's channel (cleanup stays inside its own channel domain)."""
+
+    AUD_ON = 0x91
+    AUD_OFF = 0x81
 
     def __init__(self, io: MidiIO, on_state):
         self.io = io
@@ -238,9 +355,10 @@ class Audition:
         self.timer.stop()
         self.playing = False
         for pitch in list(self._sounding):
-            self.io.send_gs(0x80, pitch, 0)
+            self.io.send_gs(self.AUD_OFF, pitch, 0)      # ch2 only (12.4-3b)
         self._sounding.clear()
-        self.io.gs_all_notes_off()
+        # NOTE: no global all-notes-off here - monitor throughput on the
+        # phone's own channel must survive an audition stop (design 12.4-3b)
         if self._on_playhead:
             self._on_playhead(None)
         self.on_state(None)
@@ -257,10 +375,10 @@ class Audition:
         while self._idx < len(self._events) and self._events[self._idx][0] <= playhead:
             tick, kind, pitch, vel = self._events[self._idx]
             if kind == 1:
-                self.io.send_gs(0x90, pitch, vel)
+                self.io.send_gs(self.AUD_ON, pitch, vel)
                 self._sounding.add(pitch)
             else:
-                self.io.send_gs(0x80, pitch, 0)
+                self.io.send_gs(self.AUD_OFF, pitch, 0)
                 self._sounding.discard(pitch)
             self._idx += 1
         self._on_playhead(playhead if self._idx < len(self._events) else None)
@@ -273,12 +391,13 @@ class Audition:
 
 
 class MainWindow(QMainWindow):
-    """Toolbar + piano roll + WinMM I/O + protocol heartbeat (design 7.1)."""
+    """Toolbar + piano roll + WinMM I/O + protocol heartbeat (design 7.1/12)."""
 
     def __init__(self, winmm_enabled: bool = True, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"MidiCompanion v{APP_VERSION}")
         self.resize(1280, 760)
+        self._hb_fail_streak = 0            # consecutive heartbeat failures (12.1-R9-M2)
 
         self.engine = Engine()
         self.bpm = engine_mod.DEFAULT_BPM
@@ -286,26 +405,35 @@ class MainWindow(QMainWindow):
         self._phone_was_online = False
         self._link = link_mod.LinkState()
         self._seq = link_mod.SeqGen()
-        self._features = (link_mod.FEATURE_AUDITION | link_mod.FEATURE_BPM_SYNC)
+        self._features = (link_mod.FEATURE_AUDITION | link_mod.FEATURE_BPM_SYNC |
+                          link_mod.FEATURE_UDP)          # bit4 (12.9)
 
-        # -- central roll -------------------------------------------------
-        self.roll = RollView(self.engine)
-        self.setCentralWidget(self.roll)
+        # -- central roll (pane = view + scrollbars) -----------------------
+        self.roll_pane = RollPane(self.engine)
+        self.roll = self.roll_pane.roll
+        self.setCentralWidget(self.roll_pane)
         self.roll.opPerformed.connect(self._on_roll_op)
         self.roll.auditionToggle.connect(self._toggle_audition)
         self.roll.previewNote.connect(self._preview_note)
+        self.roll.gridTarget.connect(self._on_grid_combo)
+        self.roll.snapChanged.connect(self._on_snap_changed)
 
-        # -- toolbar ------------------------------------------------------
+        # -- toolbar (uniform 28px buttons, X Studio grouping) --------------
         tb = self.toolbar = self.addToolBar("main")
         tb.setMovable(False)
+        tb.setFixedHeight(42)
+        tb.setStyleSheet(TOOLBAR_QSS)
 
         act_new = QAction("新建", self)
+        act_new.setShortcut("Ctrl+N")
         act_new.triggered.connect(self._new_project)
         tb.addAction(act_new)
         act_open = QAction("打开", self)
+        act_open.setShortcut("Ctrl+O")
         act_open.triggered.connect(self._open_project)
         tb.addAction(act_open)
         act_save = QAction("保存", self)
+        act_save.setShortcut("Ctrl+S")
         act_save.triggered.connect(self._save_now)
         tb.addAction(act_save)
         tb.addSeparator()
@@ -315,19 +443,22 @@ class MainWindow(QMainWindow):
         self.act_undo.triggered.connect(self._undo)
         tb.addAction(self.act_undo)
         self.act_redo = QAction("重做", self)
+        self.act_redo.setShortcut("Ctrl+Y")
         self.act_redo.triggered.connect(self._redo)
         tb.addAction(self.act_redo)
         act_rest = QAction("休止", self)
+        act_rest.setToolTip("休止:空占一格,光标推进(Space 同效)")
         act_rest.triggered.connect(self._rest)
         tb.addAction(act_rest)
         tb.addSeparator()
 
-        self.chk_monitor = QCheckBox("监听")
-        self.chk_monitor.setToolTip("实时监听:任意通道音符/延音直通 GS Wavetable(独占)")
-        self.chk_monitor.toggled.connect(self._toggle_monitor)
-        tb.addWidget(self.chk_monitor)
-        self.btn_audition = QPushButton("试听")
-        self.btn_audition.setCheckable(True)
+        self.btn_monitor = _tool_button("监听", checkable=True)
+        self.btn_monitor.setToolTip(
+            "实时监听:手机任意通道音符/延音(CC64)不等提交,直通 GS Wavetable(独占)")
+        self.btn_monitor.toggled.connect(self._toggle_monitor)
+        tb.addWidget(self.btn_monitor)
+        self.btn_audition = _tool_button("试听", checkable=True)
+        self.btn_audition.setToolTip("从头试听已录入音符(Enter 同效)")
         self.btn_audition.clicked.connect(self._toggle_audition)
         tb.addWidget(self.btn_audition)
         tb.addSeparator()
@@ -356,9 +487,24 @@ class MainWindow(QMainWindow):
         self.lbl_phone = _make_label("手机:-- ")
         tb.addWidget(self.lbl_phone)
 
-        # -- MIDI I/O -------------------------------------------------------
+        # -- MIDI I/O + UDP --------------------------------------------------
         self.io = MidiIO(self._route_message, self._on_device_change)
         self.audition = Audition(self.io, self._audition_state)
+        # MCX-UDP (design 12.6): always listening; USB wins whenever alive
+        self.udp = udp_link.UdpLink(on_triples=self._on_udp_triples,
+                                    log=log_event)
+        self.udp.start(socket.gethostname(), APP_VERSION,
+                       lambda: bool(self.io.enabled and self.io.midi_in is not None
+                                    and self.io.midi_in.is_open))
+        self.io.udp = self.udp                          # outbound arbitration hook
+        self.lbl_udp = QLabel("")
+        self.lbl_udp.setStyleSheet("color: #8A9099; padding: 0 8px;")
+        self.statusBar().addPermanentWidget(self.lbl_udp)
+        self._udp_timer = QTimer(self)
+        self._udp_timer.setInterval(POLL_MS)
+        self._udp_timer.timeout.connect(self._update_udp_label)
+        self._udp_timer.start()
+        self._update_udp_label()
         self.statusBar().showMessage("设备扫描中...")
         if winmm_enabled and self.io.enabled:
             self.io.poll_devices()
@@ -393,17 +539,17 @@ class MainWindow(QMainWindow):
 
     def _undo(self) -> None:
         if self.engine.undo():
-            self.roll.follow_cursor()
+            self.roll.follow_data_change()
             self._sync_enabled_state()
 
     def _redo(self) -> None:
         if self.engine.redo():
-            self.roll.follow_cursor()
+            self.roll.follow_data_change()
             self._sync_enabled_state()
 
     def _rest(self) -> None:
         self.engine.rest()
-        self.roll.follow_cursor()
+        self.roll.follow_data_change()
         self._sync_enabled_state()
 
     # ------------------------------------------------------------------
@@ -411,12 +557,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_grid_combo(self, index: int) -> None:
+        """Single grid-switch entry (combo, roll keys 1-6, phone CC112): keeps
+        the engine, the combo display and the CC102 echo in sync (design 12.5
+        acceptance: keys 1-6 must update the PC dropdown)."""
         if not self.engine.set_grid(index):
             return
-        self.roll.follow_cursor()
+        if self.combo_grid.currentIndex() != index:   # keys/phone path: sync display
+            self.combo_grid.blockSignals(True)
+            self.combo_grid.setCurrentIndex(index)
+            self.combo_grid.blockSignals(False)
+        self.roll.follow_data_change()      # grid switch resumes auto-follow (12.2-4)
         self._sync_enabled_state()
         self._send_state_echo()
         log_event(f"grid -> {index} ({_grid_label(index)})")
+
+    def _on_snap_changed(self, on: bool) -> None:
+        self.statusBar().showMessage("吸附:开" if on else "吸附:关(画笔/拖动落自由位置)",
+                                     3000)
 
     def _on_bpm_changed(self, value: int) -> None:
         self.bpm = value
@@ -424,19 +581,28 @@ class MainWindow(QMainWindow):
 
     def _toggle_monitor(self, on: bool) -> None:
         if on:
-            if not self.io.open_gs():
-                self.chk_monitor.setChecked(False)
+            if not self.io.ensure_gs():
+                self.btn_monitor.setChecked(False)
                 QMessageBox.warning(self, "监听不可用",
-                                    "GS Wavetable 打开失败(软件音源独占,可能已被\n"
-                                    "其他程序占用)。监听已关闭,不会自动重试。")
+                                    "GS 打开失败(可能被其他程序占用);\n"
+                                    "稍后重试或先关闭占用程序。")
                 return
             self.monitor_on = True
             log_event("monitor on")
         else:
             self.monitor_on = False
-            self.io.gs_all_notes_off()
+            # cleanup order (design 12.4-3d): stop audition (ch2 + timer) first,
+            # then a 16-channel CC123+CC64 sweep covering non-default channels
+            self._release_gs_sounding()
             log_event("monitor off")
         self._send_state_echo()
+
+    def _release_gs_sounding(self) -> None:
+        """Monitor-off / phone-offline GS cleanup (design 12.4-3d): audition
+        stop first (no dangling timer), then the full 16-channel sweep so no
+        channel keeps a hanging note."""
+        self.audition.stop()
+        self._send_all_notes_off_all()
 
     # ------------------------------------------------------------------
     # projects / export
@@ -522,10 +688,17 @@ class MainWindow(QMainWindow):
         self.btn_audition.setChecked(self.audition.playing)
 
     def _preview_note(self, pitch: int, is_on: bool) -> None:
+        """Keyboard-column click feedback (design 12.4-1/2): lazily open the GS
+        synth on first sound; on exclusive-open failure show a status-bar hint
+        (no dialog) and retry on the next press - never latched. Channel 2 so
+        a monitor-throughput phone note of the same pitch cannot cut it."""
         if is_on:
-            self.io.send_gs(0x90, pitch, 100)
+            if not self.io.ensure_gs():
+                self.statusBar().showMessage("GS 打开失败(独占占用),反馈声不可用", 3000)
+                return
+            self.io.send_gs(0x91, pitch, 100)
         else:
-            self.io.send_gs(0x80, pitch, 0)
+            self.io.send_gs(0x81, pitch, 0)
 
     # ------------------------------------------------------------------
     # WinMM routing (main thread)
@@ -551,13 +724,23 @@ class MainWindow(QMainWindow):
         now = time.monotonic() * 1000.0
         g = self.engine
         if link_mod.is_note_status(status):          # any channel, incl ch16
+            pending_before = len(g.pending)
             if (status & 0xF0) == 0x90 and d2 > 0:
                 g.note_on(d1, d2, t)
             else:
                 g.note_off(d1, t)
+            committed = len(g.pending) < pending_before
             if self.monitor_on:
-                self.io.send_gs(status, d1, d2)      # realtime through
-            self.roll.refresh()
+                self.io.send_gs(status, d1, d2)      # realtime through (not queued)
+                hi = status & 0xF0
+                if hi == 0x90:
+                    log_event(f"gs on {d1} vel {d2}" if d2 > 0 else f"gs off {d1}")
+                elif hi == 0x80:
+                    log_event(f"gs off {d1}")
+            if committed:
+                self.roll.follow_data_change()       # commit resumes auto-follow
+            else:
+                self.roll.refresh()
             self._sync_enabled_state()
             return
         if link_mod.is_all_notes_off(status, d1):    # panic: any channel CC123
@@ -565,7 +748,10 @@ class MainWindow(QMainWindow):
             if self.monitor_on:
                 self._send_all_notes_off_all()
             self.io.gs_all_notes_off()
-            self.roll.refresh()
+            if committed:
+                self.roll.follow_data_change()
+            else:
+                self.roll.refresh()
             self._sync_enabled_state()
             log_event(f"panic (CC123): committed {committed} pending group(s)")
             return
@@ -605,7 +791,7 @@ class MainWindow(QMainWindow):
                     self.combo_grid.blockSignals(True)
                     self.combo_grid.setCurrentIndex(cmd[1])
                     self.combo_grid.blockSignals(False)
-                    self.roll.follow_cursor()
+                    self.roll.follow_data_change()
                     self._send_state_echo()
                     log_event(f"phone grid -> {cmd[1]}")
             elif name == "undo":
@@ -617,6 +803,14 @@ class MainWindow(QMainWindow):
             elif name == "audition_toggle":
                 self._toggle_audition()
                 log_event("phone audition toggle")
+
+    def _on_udp_triples(self, triples, addr) -> None:
+        """MCX-UDP inband events (design 12.6): same pipeline as the WinMM
+        callback - just enqueue; the main thread drains uniformly. UDP frames
+        never carry the 0xF8 internal marker (real MIDI bytes only)."""
+        t = int(time.monotonic() * 1000.0)
+        for status, d1, d2 in triples:
+            self.io.queue.put((status & 0xFF, d1 & 0x7F, d2 & 0x7F, t))
 
     def _send_all_notes_off_all(self) -> None:
         for ch in range(16):                     # mirror the phone's panic sweep
@@ -636,9 +830,12 @@ class MainWindow(QMainWindow):
         elif not online and self._phone_was_online:
             log_event("phone offline -> panic commit + all notes off")
             self.engine.panic_commit()
-            self.io.gs_all_notes_off()
             if self.monitor_on:
-                self.chk_monitor.setChecked(False)   # monitor auto-off (design 6.6)
+                # setChecked(False) triggers _toggle_monitor(False), which runs
+                # the audited release order: audition.stop() then 16-ch sweep
+                self.btn_monitor.setChecked(False)   # monitor auto-off (design 6.6)
+            else:
+                self._release_gs_sounding()
             self.roll.refresh()
             self._sync_enabled_state()
         self._phone_was_online = online
@@ -659,7 +856,16 @@ class MainWindow(QMainWindow):
                     self.audition.playing, self._features)
                 fails = self.io.send_phone(bundle)
             if fails:
-                log_event(f"heartbeat send failures: {fails}")
+                self._hb_fail_streak += 1
+                log_event(f"heartbeat send failures: {fails} "
+                          f"(streak {self._hb_fail_streak})")
+                # re-enum self-heal (12.1-R9-M2): two consecutive failed bundles
+                # -> close the stale midiOut and reopen anchored on in_name
+                if self._hb_fail_streak >= 2:
+                    self._hb_fail_streak = 0
+                    self.io.reopen_phone_out_by_name()
+            else:
+                self._hb_fail_streak = 0
         self._update_phone_label()
 
     def _send_state_echo(self) -> None:
@@ -676,6 +882,27 @@ class MainWindow(QMainWindow):
         if self.io.midi_in.is_open:
             self.io.attach_phone_out()
         self._update_phone_label()
+
+    def _update_udp_label(self) -> None:
+        """Status-bar permanent label (design 12.6): local candidate IPs (all
+        of them - the PC has several NICs), peer addr, loss estimate, and the
+        60 s-silence firewall hint (protocol.md 9.6)."""
+        udp = self.udp
+        if udp is None or not udp.ok:
+            self.lbl_udp.setText(f"UDP:{udp_link.DEFAULT_PORT} 未监听(端口被占)")
+            return
+        ips = udp_link.local_ip_candidates()
+        ip_txt = "/".join(ips[:4]) if ips else "本机 IP 未知"
+        parts = [f"UDP {ip_txt}:{udp.port}"]
+        if udp.peer is not None:
+            parts.append(f"对端 {udp.peer[0]}:{udp.peer[1]}")
+            if udp.lost:
+                parts.append(f"丢包~{udp.lost}")
+            if udp.silent_hint():
+                parts.append("⚠60s 无包:检查防火墙/同网")
+        else:
+            parts.append("等待手机探测")
+        self.lbl_udp.setText(" · ".join(parts))
 
     def _on_device_change(self) -> None:
         # (re)open resets the dwParam2 epoch: commit any pending groups so a
@@ -706,6 +933,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:  # noqa: N802
         self.audition.stop()
+        if self.udp is not None:
+            self.udp.stop()
         self.io.shutdown()
         log_event("shutdown")
         super().closeEvent(ev)
@@ -717,22 +946,76 @@ def _make_label(text: str) -> QLabel:
     return lbl
 
 
+def _tool_button(text: str, checkable: bool = False) -> QToolButton:
+    """Uniform toolbar button (design 12.2-6): fixed 28px height via QSS,
+    hover/checked states from the shared stylesheet."""
+    btn = QToolButton()
+    btn.setText(text)
+    btn.setCheckable(checkable)
+    btn.setCursor(Qt.PointingHandCursor)
+    return btn
+
+
 def run_gui() -> int:
     app = QApplication.instance() or QApplication([])
+    icon_path = _find_icon()
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
+        log_event(f"window icon: {icon_path}")
     win = MainWindow()
+    if icon_path:
+        win.setWindowIcon(QIcon(icon_path))
     win.show()
     log_event(f"gui start v{APP_VERSION}")
     return app.exec()
 
 
 def run_smoke() -> int:
-    """Offscreen assembly smoke test: build the window without any device."""
+    """Offscreen assembly smoke test: build the window without any device,
+    exercise the v2 UI paths (resize clamp, follow arbitration, grid switch,
+    snap toggle, scrollbar sync, release order)."""
     import os as _os
     _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     win = MainWindow(winmm_enabled=False)
     win.resize(1100, 700)
+    win.show()
     win._sync_enabled_state()
     win.roll.follow_cursor()
-    QTimer.singleShot(200, app.quit)
+
+    def _exercise() -> None:
+        roll = win.roll
+        # R1-6 follow arbitration: manual vertical scroll sets suppress_follow,
+        # rest keeps it (pure-nav rest? no: rest resumes follow), locate keeps
+        roll.set_scroll_y(roll.max_scroll_y(), user=True)
+        assert roll.suppress_follow, "manual scroll must pause follow"
+        win._rest()                                # data change -> resumes follow
+        assert not roll.suppress_follow, "rest must resume auto-follow"
+        roll.set_scroll_y(roll.max_scroll_y(), user=True)
+        roll.engine.set_cursor_tick(roll.engine.cursor + roll.engine.grid_len())
+        roll.follow_cursor()
+        assert roll.suppress_follow, "pure navigation must not resume follow"
+        # R6 grid keys -> same entry as the combo
+        win._on_grid_combo(3)
+        assert win.engine.grid_index == 3 and win.combo_grid.currentIndex() == 3
+        win.roll.gridTarget.emit(9)
+        assert win.engine.grid_index == 9
+        # snap toggle
+        roll.snap = False
+        assert roll._snap(5) == 5
+        roll.snap = True
+        # scrollbars synced to the view
+        pane = win.roll_pane
+        assert pane.vbar.maximum() == roll.max_scroll_y()
+        # resize extremes: nothing out of bounds
+        win.resize(700, 380)
+        win.resize(1600, 1000)
+        roll._clamp_scroll()
+        assert 0 <= roll.scroll_y <= roll.max_scroll_y()
+        assert 0 <= roll.scroll_x <= roll.max_scroll_x()
+        # release order runs without a device (no GS): must not raise
+        win._release_gs_sounding()
+        app.quit()
+
+    QTimer.singleShot(300, _exercise)
     return app.exec()

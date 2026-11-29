@@ -4,3 +4,6 @@ __pycache__/
 .mimosa/
 companion_project.json
 selftest_project.json
+dist/
+build/
+export*.mid

@@ -16,10 +16,10 @@ from engine import Engine, PPQ
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QGridLayout, QScrollBar, QWidget
 
 ROW_H = 16
-KEY_W = 64
+KEY_W = 80                # v2: 64 -> 80 (X Studio keyboard column ~78px, design 12.2)
 RULER_H = 24
 TOP_PITCH = 84          # C6
 BOT_PITCH = 36          # C2 (design says C2..C6)
@@ -30,6 +30,11 @@ BASE_CELL_W_16 = 56.0   # 1/16 cell = 56 px at zoom 1 (design 7.1)
 BASE_PX_PER_TICK = BASE_CELL_W_16 / (PPQ // 16)
 ZOOM_MIN, ZOOM_MAX = 0.5, 8.0
 EDIT_ROW_DEFAULT = 60   # C4
+# X Studio alignment (design 12.5): keys 1-6 switch grid -> indices
+# 0 / 1 / 3 / 5 / 7 / 9 (= 1/4, 1/8, 1/16, 1/32, 1/64, 1/128 notes)
+GRID_KEY_TARGETS = {
+    Qt.Key_1: 0, Qt.Key_2: 1, Qt.Key_3: 3, Qt.Key_4: 5, Qt.Key_5: 7, Qt.Key_6: 9,
+}
 
 # Colors: design.md 7.3 (dark theme) + phone keyboard palette (PianoView)
 COL_ROW_WHITE = QColor("#202225")
@@ -51,6 +56,12 @@ COL_KEY_WHITE = QColor("#F3F1EC")
 COL_KEY_BLACK = QColor("#17191F")
 COL_KEY_ACCENT = QColor("#5B8DEF")                  # C3-C5 highlight outline
 COL_GRID_BG = QColor("#17181B")
+# v2 full note-name labels (design 12.2: white keys letter+octave, black keys
+# C#4 style at ~0.75x font, brightened gray on the black background)
+SHOW_BLACK_LABELS = True
+PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+COL_KEY_TEXT_W = QColor("#3A3F46")                  # label on white keys (dark)
+COL_KEY_TEXT_B = QColor("#9AA0AA")                  # label on black keys (brightened gray)
 
 
 def _is_black(pitch: int) -> bool:
@@ -64,6 +75,9 @@ class RollView(QWidget):
     opPerformed = Signal(str)        # engine content or cursor changed
     auditionToggle = Signal()        # Enter pressed
     previewNote = Signal(int, bool)  # keyboard column click: (pitch, is_on)
+    viewportChanged = Signal()       # scroll/zoom/size moved (scrollbar pane syncs)
+    gridTarget = Signal(int)         # keys 1-6: request grid index (design 12.5)
+    snapChanged = Signal(bool)       # ~ toggles snap (design 12.5)
 
     def __init__(self, engine: Engine, parent=None):
         super().__init__(parent)
@@ -76,6 +90,8 @@ class RollView(QWidget):
         self.edit_row = EDIT_ROW_DEFAULT
         self.playhead = None          # tick during audition, else None
         self.paint_velocity = 100
+        self.snap = True              # ~ toggles (design 12.5); Alt = temporary bypass
+        self.suppress_follow = False  # manual vertical scroll pauses auto-follow (12.2-4)
         self._bg = None
         self._bg_key = None
         self._drag = None
@@ -122,20 +138,54 @@ class RollView(QWidget):
     def _clamp_scroll(self) -> None:
         self.scroll_x = max(0.0, min(self.max_scroll_x(), self.scroll_x))
         self.scroll_y = max(0, min(self.max_scroll_y(), self.scroll_y))
+        self.viewportChanged.emit()
+
+    def set_scroll_y(self, y: int, user: bool = False) -> None:
+        """Vertical scroll entry. user=True (wheel / scrollbar drag) pauses the
+        vertical auto-follow until the next data/cursor-cell change (12.2-4)."""
+        if user:
+            self.suppress_follow = True
+        y = max(0, min(self.max_scroll_y(), int(y)))
+        if y != self.scroll_y:
+            self.scroll_y = y
+            self._bg = None            # bg is scroll-dependent (12.2-2 cache key)
+            self.update()
+            self.viewportChanged.emit()
+
+    def set_scroll_x(self, x: float, user: bool = False) -> None:
+        x = max(0.0, min(self.max_scroll_x(), float(x)))
+        if x != self.scroll_x:
+            self.scroll_x = x
+            self._bg = None
+            self.update()
+            self.viewportChanged.emit()
+
+    def follow_data_change(self) -> None:
+        """Follow after commit/rest/undo/redo/grid-switch: these change the data
+        or the cursor cell, so vertical auto-follow resumes (12.2-4)."""
+        self.suppress_follow = False
+        self.follow_cursor()
 
     def follow_cursor(self) -> None:
-        """Auto-follow: keep the cursor cell and edit row visible (design 6.6)."""
+        """Auto-follow: keep the cursor cell and edit row visible (design 6.6).
+
+        Horizontal follow always applies; vertical follow is skipped while
+        suppress_follow is set (manual scroll wins until the next data change)."""
         self._clamp_scroll()
         cx = self.tick_to_x(self.engine.cursor)
         right = self.width() - 160
         if cx > right:
             self.scroll_x = self.engine.cursor * self.ppt() - (self.width() - KEY_W - 200)
+            self._clamp_scroll()
         elif cx < KEY_W + 40:
             self.scroll_x = max(0.0, self.engine.cursor * self.ppt() - 200)
-        cy = self.pitch_to_y(self.edit_row)
-        if cy < RULER_H or cy > self.height() - ROW_H:
-            self.scroll_y = max(0, min(self.max_scroll_y(),
-                                       (TOP_PITCH - self.edit_row) * ROW_H - self.grid_h() // 2))
+            self._clamp_scroll()
+        if not self.suppress_follow:
+            cy = self.pitch_to_y(self.edit_row)
+            if cy < RULER_H or cy > self.height() - ROW_H:
+                self.scroll_y = max(0, min(self.max_scroll_y(),
+                                           (TOP_PITCH - self.edit_row) * ROW_H - self.grid_h() // 2))
+                self.viewportChanged.emit()
         self.update()
 
     # ------------------------------------------------------------------
@@ -143,7 +193,11 @@ class RollView(QWidget):
     # ------------------------------------------------------------------
 
     def _ensure_bg(self) -> None:
-        key = (self.width(), self.height())
+        # v2 root-cause fix (design 12.2-2): the cache key must include the
+        # scroll position - the keyboard column / row stripes are baked into
+        # the pixmap, so without scroll in the key the keyboard stayed on
+        # stale pixels after any vertical scroll ("roll keys don't follow").
+        key = (self.width(), self.height(), int(self.scroll_x), int(self.scroll_y))
         if self._bg is not None and self._bg_key == key:
             return
         w, h = max(1, self.width()), max(1, self.height())
@@ -168,17 +222,24 @@ class RollView(QWidget):
             y = RULER_H + row * ROW_H - self.scroll_y
             if y > h or y + ROW_H < RULER_H:
                 continue
-            color = COL_KEY_BLACK if _is_black(pitch) else COL_KEY_WHITE
+            black = _is_black(pitch)
+            color = COL_KEY_BLACK if black else COL_KEY_WHITE
             p.fillRect(QRect(2, y + 1, KEY_W - 6, ROW_H - 2), color)
             if 48 <= pitch <= 72:                    # C3..C5 accent outline
                 p.setPen(QPen(COL_KEY_ACCENT, 1))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(QRect(2, y + 1, KEY_W - 6, ROW_H - 2))
-            if pitch % 12 == 0:
-                p.setPen(COL_TEXT)
-                p.setFont(QFont("Segoe UI", 7))
+            label = f"{PITCH_NAMES[pitch % 12]}{pitch // 12 - 1}"
+            if not black:                            # every white key: letter + octave
+                p.setPen(COL_KEY_TEXT_W)
+                p.setFont(QFont("Segoe UI", 8))
                 p.drawText(QRect(0, y, KEY_W - 8, ROW_H), Qt.AlignRight | Qt.AlignVCenter,
-                           f"C{pitch // 12 - 1}")
+                           label)
+            elif SHOW_BLACK_LABELS:                  # black keys: C#4 style, 0.75x font
+                p.setPen(COL_KEY_TEXT_B)
+                p.setFont(QFont("Segoe UI", 6))
+                p.drawText(QRect(0, y, KEY_W - 8, ROW_H), Qt.AlignRight | Qt.AlignVCenter,
+                           label)
         p.end()
         self._bg = pm
         self._bg_key = key
@@ -281,6 +342,13 @@ class RollView(QWidget):
                      else QPen(COL_NOTE_BORDER, 1))
         p.drawRoundedRect(rect, 3, 3)
 
+    def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt naming)
+        """Full-resize adaptation (design 12.2-5): re-clamp the scroll range so
+        nothing can go out of bounds, drop the stale background, notify bars."""
+        self._clamp_scroll()
+        self.viewportChanged.emit()
+        super().resizeEvent(ev)
+
     # ------------------------------------------------------------------
     # hit testing / interaction
     # ------------------------------------------------------------------
@@ -295,6 +363,8 @@ class RollView(QWidget):
         return None
 
     def _snap(self, tick: int) -> int:
+        if not self.snap:                        # ~ toggles snap off (design 12.5)
+            return int(tick)
         g = self.engine.grid_len()
         return int(round(tick / g)) * g
 
@@ -460,49 +530,65 @@ class RollView(QWidget):
             anchor_tick = self.x_to_tick(x)
             factor = 1.15 if d.y() > 0 else 1 / 1.15
             self.zoom = max(ZOOM_MIN, min(ZOOM_MAX, self.zoom * factor))
-            self.scroll_x = anchor_tick * self.ppt() - (x - KEY_W)
-        elif mods & Qt.ShiftModifier:                       # vertical
-            self.scroll_y -= int(d.y() / 120 * 3 * ROW_H)
+            self.set_scroll_x(anchor_tick * self.ppt() - (x - KEY_W))
+        elif mods & Qt.ShiftModifier:                       # vertical (manual: pauses follow)
+            self.set_scroll_y(self.scroll_y - int(d.y() / 120 * 3 * ROW_H), user=True)
         else:                                               # horizontal
-            self.scroll_x += (d.y() + d.x()) / 120 * 60
-        self._clamp_scroll()
+            self.set_scroll_x(self.scroll_x + (d.y() + d.x()) / 120 * 60)
         self.update()
 
     def keyPressEvent(self, ev) -> None:  # noqa: N802
+        # X Studio alignment (design 12.5): 1-6 = grid, ~ = snap,
+        # Ctrl+Z/Y = undo/redo, Backspace/Delete = delete selection,
+        # F1/F2 = select/paint tools. Space rest is a deliberate deviation.
         g = self.engine
         k, mods = ev.key(), ev.modifiers()
-        if k in (Qt.Key_Space,):
+        if k == Qt.Key_Space:
             g.rest()
-            self.follow_cursor()
+            self.follow_data_change()
             self.opPerformed.emit("rest")
-        elif k == Qt.Key_Backspace or (k == Qt.Key_Z and mods & Qt.ControlModifier
-                                       and not mods & Qt.ShiftModifier):
+        elif k == Qt.Key_Z and mods & Qt.ControlModifier and not mods & Qt.ShiftModifier:
             if g.undo():
-                self.follow_cursor()
+                self.follow_data_change()
                 self.opPerformed.emit("undo")
         elif (k == Qt.Key_Y and mods & Qt.ControlModifier) or \
              (k == Qt.Key_Z and mods & (Qt.ControlModifier | Qt.ShiftModifier)):
             if g.redo():
-                self.follow_cursor()
+                self.follow_data_change()
                 self.opPerformed.emit("redo")
+        elif k in (Qt.Key_Backspace, Qt.Key_Delete):        # both: delete selection only
+            if self.selection:
+                g.delete_notes(list(self.selection))
+                self.selection.clear()
+                self.opPerformed.emit("delete")
         elif k in (Qt.Key_Enter, Qt.Key_Return):
             self.auditionToggle.emit()
+        elif k in GRID_KEY_TARGETS:
+            self.gridTarget.emit(GRID_KEY_TARGETS[k])
+        elif k == Qt.Key_QuoteLeft:                         # ~ snap toggle
+            self.snap = not self.snap
+            self.snapChanged.emit(self.snap)
+        elif k == Qt.Key_F1:
+            self.tool = "select"
+        elif k == Qt.Key_F2:
+            self.tool = "paint"
         elif k == Qt.Key_Left:
             g.set_cursor_tick(g.cursor - g.grid_len())
-            self.follow_cursor()
+            self.follow_cursor()                            # pure nav: no follow reset (12.2-4)
             self.opPerformed.emit("locate")
         elif k == Qt.Key_Right:
             g.set_cursor_tick(g.cursor + g.grid_len())
             self.follow_cursor()
             self.opPerformed.emit("locate")
         elif k == Qt.Key_Up or k == Qt.Key_Down:
-            step = 12 if mods & Qt.ControlModifier else 1
+            step = 12 if mods & (Qt.ControlModifier | Qt.ShiftModifier) else 1
             delta = -step if k == Qt.Key_Up else step
-            if self.selection:                              # move selected notes
+            if self.selection:                              # move selected notes (data change)
                 moved = g.move_notes(list(self.selection), 0, delta)
                 self.selection = set(moved)
+                self.follow_data_change()
                 self.opPerformed.emit("move")
-            else:                                           # move the edit row
+            else:                                           # move the edit row (pure nav)
                 self.edit_row = max(BOT_PITCH, min(TOP_PITCH, self.edit_row + delta))
                 self.follow_cursor()
                 self.opPerformed.emit("locate")
@@ -510,15 +596,6 @@ class RollView(QWidget):
             self.selection = set(g.notes)
         elif k == Qt.Key_Escape:
             self.selection.clear()
-        elif k == Qt.Key_Delete:
-            if self.selection:
-                g.delete_notes(list(self.selection))
-                self.selection.clear()
-                self.opPerformed.emit("delete")
-        elif k == Qt.Key_1:
-            self.tool = "select"
-        elif k == Qt.Key_2:
-            self.tool = "paint"
         else:
             super().keyPressEvent(ev)
             return
@@ -535,3 +612,77 @@ class RollView(QWidget):
     def refresh(self) -> None:
         """Redraw after engine changed from outside (phone input, undo...)."""
         self.update()
+
+
+SCROLLBAR_QSS = """
+QScrollBar:vertical { background: #1B1D21; width: 14px; margin: 0; }
+QScrollBar::handle:vertical { background: #3A4048; min-height: 30px;
+    border-radius: 4px; margin: 2px; }
+QScrollBar::handle:vertical:hover { background: #5B8DEF; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: #1B1D21; height: 14px; margin: 0; }
+QScrollBar::handle:horizontal { background: #3A4048; min-width: 30px;
+    border-radius: 4px; margin: 2px; }
+QScrollBar::handle:horizontal:hover { background: #5B8DEF; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+"""
+
+
+class RollPane(QWidget):
+    """RollView + vertical/horizontal QScrollBar, mutually synced (design 12.2-3).
+
+    - view -> bars: RollView.viewportChanged re-syncs ranges/values (signals
+      blocked, no feedback loop);
+    - bars -> view: dragging either scrollbar is a manual scroll -> vertical
+      drags set suppress_follow so auto-follow does not fight the user;
+    - style matches the X Studio dual-axis scrollbars (dark, thin)."""
+
+    def __init__(self, engine: Engine, parent=None):
+        super().__init__(parent)
+        self.roll = RollView(engine)
+        self.vbar = QScrollBar(Qt.Orientation.Vertical)
+        self.hbar = QScrollBar(Qt.Orientation.Horizontal)
+        for bar, step in ((self.vbar, ROW_H), (self.hbar, 60)):
+            bar.setSingleStep(step)
+            bar.setPageStep(200)
+        self.vbar.setRange(0, 0)
+        self.hbar.setRange(0, 0)
+        corner = QWidget()
+        corner.setFixedWidth(14)
+        corner.setStyleSheet("background-color: #1B1D21; border: none;")
+        lay = QGridLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.roll, 0, 0)
+        lay.addWidget(self.vbar, 0, 1)
+        lay.addWidget(self.hbar, 1, 0)
+        lay.addWidget(corner, 1, 1)
+        self.roll.viewportChanged.connect(self._sync_bars)
+        self.vbar.valueChanged.connect(self._v_moved)
+        self.hbar.valueChanged.connect(self._h_moved)
+        self.setStyleSheet(SCROLLBAR_QSS)
+        self._sync_bars()
+
+    # -- bars -> view (manual scroll) --------------------------------------
+
+    def _v_moved(self, value: int) -> None:
+        self.roll.set_scroll_y(value, user=True)     # manual: pause auto-follow
+
+    def _h_moved(self, value: int) -> None:
+        self.roll.set_scroll_x(float(value))
+
+    # -- view -> bars -------------------------------------------------------
+
+    def _sync_bars(self) -> None:
+        for bar, value, vmax, page in (
+                (self.vbar, self.roll.scroll_y, self.roll.max_scroll_y(),
+                 max(1, self.roll.grid_h())),
+                (self.hbar, int(self.roll.scroll_x), int(self.roll.max_scroll_x()),
+                 max(1, self.roll.width() - KEY_W))):
+            bar.blockSignals(True)
+            bar.setRange(0, max(0, int(vmax)))
+            bar.setPageStep(max(1, int(page)))
+            bar.setValue(int(value))
+            bar.blockSignals(False)

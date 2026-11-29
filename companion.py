@@ -22,23 +22,31 @@ import sys
 import time
 import traceback
 
-# Gate contract constants (design.md section 8)
-BASE_DIR = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion"
-LOG_PATH = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion/companion_log.txt"
-PROJECT_PATH = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion/companion_project.json"
-SELFTEST_MID_PATH = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion/selftest.mid"
-SELFTEST_PROJECT_PATH = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion/selftest_project.json"
-APP_VERSION = "1.0.0"
+# Gate contract constants (design.md section 8). v2 (design 12.7-1): when
+# frozen (PyInstaller exe) BASE_DIR is derived from the exe location so logs,
+# projects, exports and selftest artifacts land next to the binary - moving
+# dist/ anywhere keeps working. In dev mode it stays the literal repo path.
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = "C:/Users/fanqu/Desktop/MIDI/MidiCompanion"
+LOG_PATH = os.path.join(BASE_DIR, "companion_log.txt")
+PROJECT_PATH = os.path.join(BASE_DIR, "companion_project.json")
+SELFTEST_MID_PATH = os.path.join(BASE_DIR, "selftest.mid")
+SELFTEST_PROJECT_PATH = os.path.join(BASE_DIR, "selftest_project.json")
+APP_VERSION = "1.1.0"
 PROJECT_FORMAT = 1
 EXPORT_DIALOG_DIR = "C:/Users/fanqu/Desktop"
 
-# Pure-logic modules (design layering: --selftest imports only these three)
-if BASE_DIR not in sys.path:
+# Pure-logic modules (design layering: --selftest imports only these four;
+# udp_link is pure stdlib - frame codec covered by selftest since v1.1)
+if not getattr(sys, "frozen", False) and BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import engine as engine_mod
 import link as link_mod
 import smf
+import udp_link as udp_mod
 from engine import Engine, PPQ, GRIDS
 
 
@@ -268,7 +276,7 @@ def _t_grid_math():
 
 
 def _t_grid_switch():
-    e = Engine()  # default 1/8, cell = 60 ticks
+    e = Engine(grid_index=5)  # explicit legacy cell 1/8-per-beat = 60 ticks
     e.note_on(60, 100, 0)
     e.note_off(60, 100)
     assert _fmt_notes(e) == [(0, 60, 100, 60)] and e.cursor == 60
@@ -284,7 +292,7 @@ def _t_grid_switch():
     e.note_off(62, 5100)
     assert _fmt_notes(e) == [(0, 60, 100, 60), (120, 62, 90, 120)]
     # pending groups keep their locked target/length across a grid switch
-    e2 = Engine()
+    e2 = Engine(grid_index=5)
     e2.note_on(60, 100, 0)              # G1 pending: target 0, len 60
     e2.set_grid(0)                      # 1/1: cursor floors 60 -> 0
     assert e2.pending[0].locked_len == 60 and e2.pending[0].target == 0
@@ -293,7 +301,7 @@ def _t_grid_switch():
 
 
 def _t_single_note_commit():
-    e = Engine()
+    e = Engine(grid_index=5)
     e.note_on(60, 100, 0)
     assert not e.notes and len(e.pending) == 1 and e.cursor == 60  # open claims cell
     assert e.note_off(60, 120)
@@ -305,7 +313,7 @@ def _t_single_note_commit():
 
 
 def _t_chord_group():
-    e = Engine()
+    e = Engine(grid_index=5)
     e.note_on(60, 100, 0)
     e.note_on(64, 90, 40)
     e.note_on(67, 80, 80)
@@ -321,7 +329,7 @@ def _t_chord_group():
 
 
 def _t_slow_arpeggio():
-    e = Engine()                        # gaps > 90 ms: separate groups/cells
+    e = Engine(grid_index=5)                        # gaps > 90 ms: separate groups/cells
     e.note_on(60, 100, 0)
     e.note_on(64, 90, 200)
     e.note_off(60, 300)
@@ -330,7 +338,7 @@ def _t_slow_arpeggio():
 
 
 def _t_glissando():
-    e = Engine()                        # off commits immediately, no re-absorb
+    e = Engine(grid_index=5)                        # off commits immediately, no re-absorb
     e.note_on(60, 100, 0)
     e.note_off(60, 50)
     assert _fmt_notes(e) == [(0, 60, 100, 60)]
@@ -342,12 +350,12 @@ def _t_glissando():
 
 
 def _t_same_pitch_repeat():
-    e = Engine()                        # repeat on while held: merged
+    e = Engine(grid_index=5)                        # repeat on while held: merged
     e.note_on(60, 100, 0)
     e.note_on(60, 110, 50)
     e.note_off(60, 100)
     assert _fmt_notes(e) == [(0, 60, 100, 60)]
-    e2 = Engine()                       # repeat on after release: two cells
+    e2 = Engine(grid_index=5)                       # repeat on after release: two cells
     e2.note_on(60, 100, 0)
     e2.note_off(60, 30)
     e2.note_on(60, 110, 60)
@@ -356,7 +364,7 @@ def _t_same_pitch_repeat():
 
 
 def _t_staccato():
-    e = Engine()
+    e = Engine(grid_index=5)
     for i, (pitch, vel) in enumerate(((60, 100), (62, 90), (64, 80))):
         t = i * 120
         e.note_on(pitch, vel, t)
@@ -365,7 +373,7 @@ def _t_staccato():
 
 
 def _t_two_finger_same_key():
-    e = Engine()   # 2nd on ignored; 1st off commits; 2nd off stale
+    e = Engine(grid_index=5)   # 2nd on ignored; 1st off commits; 2nd off stale
     e.note_on(60, 100, 0)
     e.note_on(60, 110, 10)
     e.note_off(60, 20)
@@ -375,14 +383,14 @@ def _t_two_finger_same_key():
 
 
 def _t_vel0_noteoff():
-    e = Engine()   # velocity 0 arrives as NoteOff (MIDI convention)
+    e = Engine(grid_index=5)   # velocity 0 arrives as NoteOff (MIDI convention)
     e.note_on(60, 100, 0)
     e.note_on(60, 0, 40)
     assert _fmt_notes(e) == [(0, 60, 100, 60)] and not e.pending
 
 
 def _t_long_press_overlap():
-    e = Engine()   # multi-pending: later groups commit first, G1 lands at 0
+    e = Engine(grid_index=5)   # multi-pending: later groups commit first, G1 lands at 0
     e.note_on(60, 100, 0)               # G1 target 0, A -> 60
     e.note_on(62, 90, 200)              # window expired: G2 target 60, A -> 120
     e.note_off(62, 300)                 # G2 commits
@@ -396,7 +404,7 @@ def _t_long_press_overlap():
 
 
 def _t_grid_switch_collision():
-    e = Engine()   # design.md 6.5: floor pulls A back onto a pending target
+    e = Engine(grid_index=5)   # design.md 6.5: floor pulls A back onto a pending target
     e.note_on(60, 100, 0)               # G1 pending target 0, A = 60
     e.set_grid(3)                       # 1/4: A = floor(60/120)*120 = 0 (hits G1)
     assert e.cursor == 0
@@ -410,7 +418,7 @@ def _t_grid_switch_collision():
 
 
 def _t_replace():
-    e = Engine()   # commit onto an occupied cell replaces the whole cell
+    e = Engine(grid_index=5)   # commit onto an occupied cell replaces the whole cell
     e.note_on(60, 100, 0)
     e.note_off(60, 50)
     assert _fmt_notes(e) == [(0, 60, 100, 60)]
@@ -426,7 +434,7 @@ def _t_replace():
 
 
 def _t_rest():
-    e = Engine()   # rest advances the cursor, undo/redo restores it
+    e = Engine(grid_index=5)   # rest advances the cursor, undo/redo restores it
     assert e.rest() == 60 and e.rest() == 120
     assert not e.notes
     assert e.undo() and e.cursor == 60
@@ -435,7 +443,7 @@ def _t_rest():
     assert e.redo() and e.cursor == 120
     assert not e.redo()
     # rest is allowed while a group is pending; hole lands to its right
-    e2 = Engine()
+    e2 = Engine(grid_index=5)
     e2.note_on(60, 100, 0)              # G1 pending target 0
     e2.rest()                           # A 60 -> 120
     e2.note_off(60, 5000)
@@ -443,7 +451,7 @@ def _t_rest():
 
 
 def _t_undo_redo():
-    e = Engine()   # LIFO + every new push clears the redo stack (design 6.1)
+    e = Engine(grid_index=5)   # LIFO + every new push clears the redo stack (design 6.1)
     e.note_on(60, 100, 0)
     e.note_off(60, 50)                  # push 1 (commit)
     e.rest()                            # push 2 (rest)
@@ -466,7 +474,7 @@ def _t_undo_redo():
     e.rest()
     assert not e.redo()
     # mouse edits: undo restores content but the cursor does not move (6.4)
-    e2 = Engine()
+    e2 = Engine(grid_index=5)
     n = e2.add_note(480, 60, 100, 60)
     e2.rest()                           # A 0 -> 60
     e2.delete_notes([n])
@@ -474,7 +482,7 @@ def _t_undo_redo():
 
 
 def _t_mouse_edits():
-    e = Engine()
+    e = Engine(grid_index=5)
     a = e.add_note(0, 60, 100, 60)
     b = e.add_note(60, 62, 90, 60)
     assert a and b
@@ -495,7 +503,7 @@ def _t_mouse_edits():
 
 
 def _t_panic_commit():
-    e = Engine()
+    e = Engine(grid_index=5)
     assert e.panic_commit() == 0                     # idle panic is a no-op
     e.note_on(60, 100, 0)                            # G1 @0
     e.note_on(64, 90, 50)                            # joins G1 (within window)
@@ -544,7 +552,7 @@ def _t_link_decode():
     b = link_mod.heartbeat_bundle(7, 5, 120, True, 0b011)
     vals = {(m[1], m[2]) for m in b}
     assert (104, 0x27) in vals                 # seq 7 | audition bit5
-    assert (105, 1) in vals and (106, 0) in vals
+    assert (105, 1) in vals and (106, 1) in vals   # v1.1: MINOR = 1 (design 12.9)
     assert (102, 5) in vals and (103, 80) in vals and (107, 0b011) in vals
     alive = link_mod.alive_bundle(9)
     assert [m[1] for m in alive] == [104, 105, 106]   # degraded bundle: alive set only
@@ -591,9 +599,13 @@ def _t_link_timeout_and_degrade():
     st3.feed_version(1, 1)
     st3.feed_phone_hb(6, 0)
     assert not st3.degraded and st3.commands_enabled(100)
-    # feature mask constants (protocol.md 3.2: bit0 monitor, bit1 audition, bit2 bpm)
+    # feature mask constants (protocol.md 3.2: bit0 monitor, bit1 audition,
+    # bit2 bpm; v1.1 adds bit4 UDP - design 12.9, KNOWN_MASK updated in step)
     assert link_mod.FEATURE_MONITOR == 1 and link_mod.FEATURE_AUDITION == 2
-    assert link_mod.FEATURE_BPM_SYNC == 4 and link_mod.FEATURE_KNOWN_MASK == 0b0111
+    assert link_mod.FEATURE_BPM_SYNC == 4
+    assert link_mod.FEATURE_UDP == 1 << 4 == 16
+    assert link_mod.FEATURE_KNOWN_MASK == 0b10111
+    assert link_mod.PROTOCOL_MINOR == 1 and link_mod.PROTOCOL_MAJOR == 1
 
 
 def _write_selftest_mid(payload: bytes) -> None:
@@ -647,8 +659,65 @@ def _t_smf_vlq():
         assert value == v and pos == len(raw), f"VLQ roundtrip failed: {v}"
 
 
+def _t_defaults_and_labels():
+    """v2 defaults + note-value label table (design 12.5)."""
+    assert engine_mod.DEFAULT_GRID_INDEX == 1
+    e = Engine()                                  # production default = 1/8 note
+    assert e.grid_index == 1 and e.grid_len() == 240
+    e.rest()
+    assert e.cursor == 240 and e.rest() == 480
+    assert len(engine_mod.GRID_LABEL_SHORT) == len(GRIDS) \
+        == len(engine_mod.GRID_LABEL_LONG) == 10
+    assert engine_mod.GRID_LABEL_SHORT == ("1/4", "1/8", "1/3", "1/16", "1/6",
+                                           "1/32", "1/12", "1/64", "1/24", "1/128")
+    assert engine_mod.GRID_LABEL_LONG == ("1/4 音符", "1/8 音符", "1/3 三连",
+                                          "1/16 音符", "1/6 三连", "1/32 音符",
+                                          "1/12 三连", "1/64 音符", "1/24 三连",
+                                          "1/128 音符")
+    # direct-denominator labels carry the note value 4x the per-beat count
+    for i, x in enumerate(GRIDS):
+        expect = x if x in (3, 6, 12, 24) else 4 * x
+        assert engine_mod.GRID_LABEL_SHORT[i] == f"1/{expect}", \
+            f"label[{i}] should read 1/{expect}"
+    # feature mask reported with the UDP bit already part of the known set
+    b = link_mod.heartbeat_bundle(1, 1, 120, False, link_mod.FEATURE_KNOWN_MASK)
+    vals = {(m[1], m[2]) for m in b}
+    assert (107, 0b10111) in vals
+
+
+def _t_udp_frame():
+    """MCX-UDP frame codec (protocol.md 9.2; pure stdlib, selftest-covered)."""
+    triples = [(0x90, 60, 100), (0xBF, 117, 5), (0x80, 60, 0)]
+    raw = udp_mod.pack_event(0xFFFF, 123456, triples)
+    m = udp_mod.parse_frame(raw)
+    assert m is not None and m["type"] == udp_mod.TYPE_EVENT
+    assert m["seq"] == 0xFFFF and m["tstamp"] == 123456
+    assert m["triples"] == triples
+    # count clamp + short payloads rejected
+    assert len(udp_mod.pack_event(0, 0, [(0x90, 60, 1)] * 200)) > 0   # clamped to 127
+    assert udp_mod.parse_frame(raw[:5]) is None                       # truncated
+    assert udp_mod.parse_frame(b"XXXX" + raw[4:]) is None             # bad magic
+    assert udp_mod.parse_frame(b"MCX" + bytes([9]) + raw[4:]) is None  # bad ver
+    # probe: empty payload
+    m2 = udp_mod.parse_frame(udp_mod.pack_probe(7, 42))
+    assert m2["type"] == udp_mod.TYPE_PROBE and m2["triples"] == []
+    # announce: hostname/version/flags roundtrip + trailing bytes ignored
+    ann = udp_mod.pack_announce(9, 5, "DESKTOP-ABC", "1.1.0", True)
+    m3 = udp_mod.parse_frame(ann + b"\x00\x01future")
+    assert m3["hostname"] == "DESKTOP-ABC" and m3["version"] == "1.1.0"
+    assert m3["usb_online"] is True
+    ann_off = udp_mod.pack_announce(1, 1, "pc", "1.0.0", False)
+    assert udp_mod.parse_frame(ann_off)["usb_online"] is False
+    # long hostname truncated to the 32-byte domain, length prefix consistent
+    m4 = udp_mod.parse_frame(udp_mod.pack_announce(1, 1, "H" * 40, "9", True))
+    assert m4 is not None and len(m4["hostname"]) <= 32
+    # unknown type ignored (forward compat): header shape but type 0x7F
+    unknown = b"MCX" + bytes([1, 0x7F, 0, 3, 0, 0, 0, 0, 0])
+    assert udp_mod.parse_frame(unknown) is None
+
+
 def _t_project_roundtrip():
-    e = Engine()
+    e = Engine(grid_index=5)
     e.note_on(60, 100, 0)
     e.note_off(60, 50)
     e.note_on(64, 90, 5000)
@@ -656,7 +725,7 @@ def _t_project_roundtrip():
     e.set_grid(7)                 # 1/16, cell 30 ticks
     e.set_cursor_tick(480)
     assert _save_selftest_project(e, 132)
-    e2 = Engine()
+    e2 = Engine(grid_index=5)
     ok2, bpm, err = _load_selftest_project(e2)
     assert ok2, err
     assert bpm == 132 and e2.grid_index == 7
@@ -687,6 +756,8 @@ def run_selftest() -> int:
         ("link decode (CC112 domain / unknown CC / pulse)", _t_link_decode),
         ("link heartbeat seq wrap / desync", _t_link_heartbeat_seq),
         ("link timeout + degrade (alive set still online)", _t_link_timeout_and_degrade),
+        ("v2 defaults + note-value labels (grid 1/8 note)", _t_defaults_and_labels),
+        ("MCX-UDP frame codec (event/probe/announce)", _t_udp_frame),
         ("SMF roundtrip via selftest.mid", _t_smf_roundtrip),
         ("SMF VLQ encode/decode", _t_smf_vlq),
         ("project JSON roundtrip", _t_project_roundtrip),
