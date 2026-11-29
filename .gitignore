@@ -1,0 +1,4 @@
+companion_log.txt
+*.mid
+__pycache__/
+.mimosa/
