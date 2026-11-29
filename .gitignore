@@ -2,3 +2,5 @@ companion_log.txt
 *.mid
 __pycache__/
 .mimosa/
+companion_project.json
+selftest_project.json

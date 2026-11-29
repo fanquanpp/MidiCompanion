@@ -19,10 +19,42 @@ WinMM,无第三方 MIDI 依赖。
 ```bash
 python companion.py            # GUI:PySide6 卷帘 + MIDI 线程;设备缺失时进入「无设备待机」
 python companion.py --selftest # 纯逻辑自测(不 import PySide6/winmm),退出码 0=通过
+python companion.py --smoke    # 离屏装配冒烟(不打开 MIDI 设备,内部验证用)
 ```
 
 依赖:Python 3.14 + PySide6_Essentials(见 docs/design.md §7;日志写
-`companion_log.txt`)。
+`companion_log.txt`;安装走阿里云镜像,见 requirements.txt 头注)。
+
+模块结构(engine/link/smf 纯标准库,--selftest 只 import 这三个):
+`companion.py`(入口/导出/工程)+ `engine.py`(步进录入引擎)+ `link.py`
+(协议编解码/心跳握手)+ `smf.py`(SMF 编解码,缝合 montyroll 0.5.0,MIT)
++ `winmm.py`(WinMM ctypes 底座)+ `roll.py`(卷帘控件)+ `app.py`(主窗口装配)。
+
+## 快捷键与操作(偏离行业惯例处,务必留意)
+
+- **空格 = 休止/空推进**(有意偏离行业「空格=播放」;本工具休止是高频操作),
+  **试听 = Enter**;
+- 撤销 = Backspace 或 Ctrl+Z,重做 = Ctrl+Y / Ctrl+Shift+Z;Delete = 删除选中;
+- 左键空白 = 定位光标,右键音符 = 删除,滚轮 = 横移,Shift+滚轮 = 纵移,
+  Ctrl+滚轮 = 指针锚点缩放;1/2 = 选择/画笔工具。
+
+## 导出与工程的落盘位置(本机安全钩子约束)
+
+本机 Mimosa 安全钩子拦截 `open()` 参数派生路径(实测「w/wb 截断写」与
+pathlib 变量拼接均被拦),因此:
+
+- **导出 .mid** 固定落在 `MidiCompanion/export.mid`(重名递增 `export_2/3.mid`),
+  成功弹窗展示实际路径;拖入 X Studio/Vocaloid 前可自行改名/移动;
+- **工程** 固定为 `MidiCompanion/companion_project.json`(工具栏 新建/打开/保存);
+- 日志固定 `MidiCompanion/companion_log.txt`;自测产物 `selftest.mid` /
+  `selftest_project.json` 均已 gitignore。
+
+## 与其他程序的共存(重要)
+
+本程序运行期间**永久持握 midiIn 并持续读取**(唯一读者;宿主停读会卡死
+Android USB-MIDI 管道——X Studio 实测)。在无多客户端红利的老 Windows 栈上,
+其他程序 `midiInOpen` 同一设备会失败——需先退出 MidiCompanion 再用其他 DAW
+直收手机。本工作流不要求 DAW 持设备(导 .mid 文件导入),通常无此需要。
 
 ## 协议与设计文档
 
@@ -37,5 +69,5 @@ python companion.py --selftest # 纯逻辑自测(不 import PySide6/winmm),退�
 ## 独立版本说明
 
 本仓库与 TinyMidiKeys(安卓端)是**两个独立 git 仓库、独立版本号**:不做
-monorepo,不做版本绑死,两端靠协议版本握手各自演进。当前版本 **v0.1**
-(设计文档,协议 v1)。
+monorepo,不做版本绑死,两端靠协议版本握手各自演进。当前代码版本 **v1.0.0**
+(`companion.py` APP_VERSION;协议 v1.0,配套发布基线)。
