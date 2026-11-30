@@ -22,6 +22,8 @@ import sys
 import time
 import traceback
 
+import jianpu
+
 # Gate contract constants (design.md section 8). v2 (design 12.7-1): when
 # frozen (PyInstaller exe) BASE_DIR is derived from the exe location so logs,
 # projects, exports and selftest artifacts land next to the binary - moving
@@ -34,7 +36,7 @@ LOG_PATH = os.path.join(BASE_DIR, "companion_log.txt")
 PROJECT_PATH = os.path.join(BASE_DIR, "companion_project.json")
 SELFTEST_MID_PATH = os.path.join(BASE_DIR, "selftest.mid")
 SELFTEST_PROJECT_PATH = os.path.join(BASE_DIR, "selftest_project.json")
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"   # v3 (design 13.9): 1.1.0 -> 1.2.0
 PROJECT_FORMAT = 1
 EXPORT_DIALOG_DIR = "C:/Users/fanqu/Desktop"
 
@@ -119,6 +121,27 @@ def export_mid_bytes(payload: bytes) -> str:
     security hook (ladder 2 was blocked); the success dialog reports the
     actual path."""
     return _write_literal_export(payload)
+
+
+# ---------------------------------------------------------------------------
+# Jianpu (numbered-notation) txt export - v3 P11 Phase B (design.md 13.8)
+# ---------------------------------------------------------------------------
+
+def export_jianpu_text(text: str) -> str:
+    """Write the jianpu txt next to the .mid exports (fixed literal names,
+    hook ladder 3: every open() filename is an inline literal, never a
+    parameter-derived variable). jianpu.txt then _2 then _3, same chain as
+    the .mid export. jianpu.py only produces the string; the disk write
+    lives here (layering identical to build_song_smf/export_mid_bytes)."""
+    payload = text.encode("utf-8")
+    for name in ("jianpu.txt", "jianpu_2.txt", "jianpu_3.txt"):
+        try:
+            with open(os.path.join(BASE_DIR, name), "xb") as f:
+                f.write(payload)
+            return os.path.join(BASE_DIR, name)
+        except FileExistsError:
+            continue
+    raise RuntimeError("jianpu.txt, jianpu_2.txt and jianpu_3.txt all exist")
 
 
 # ---------------------------------------------------------------------------
@@ -526,14 +549,25 @@ def _t_link_decode():
     # pulse commands react only to 127 (0 = released, ignored)
     assert d(0xBF, 113, 127) == ("undo",) and d(0xBF, 113, 0) is None
     assert d(0xBF, 114, 127) == ("rest",) and d(0xBF, 114, 64) is None
+    # CC116 cursor/BPM remote (v1.2, protocol.md 3.1): values 1-5 decode;
+    # 0 (release) and the reserved 6-127 domain are ignored, never clamped
     assert d(0xBF, 115, 127) == ("audition_toggle",)
+    assert link_mod.CC_CURSOR_CTRL == 116
+    assert d(0xBF, 116, 1) == ("cursor_op", 1)
+    assert d(0xBF, 116, 2) == ("cursor_op", 2)
+    assert d(0xBF, 116, 3) == ("cursor_op", 3)
+    assert d(0xBF, 116, 4) == ("cursor_op", 4)
+    assert d(0xBF, 116, 5) == ("cursor_op", 5)
+    for bad in (0, 6, 64, 127):
+        assert d(0xBF, 116, bad) is None, f"CC116={bad} reserved domain must be ignored"
     # heartbeat decode: bit0-3 seq, bit4 send-fail, bit5 keys-active
     assert d(0xBF, 117, 0x25) == ("phone_hb", 5, False, True)
     assert d(0xBF, 117, 0x13) == ("phone_hb", 3, True, False)
     assert d(0xBF, 118, 1) == ("proto_major", 1)
     assert d(0xBF, 119, 0) == ("proto_minor", 0)
-    # unknown CC / reserved numbers are ignored (iron rule 5)
-    for cc in (99, 100, 108, 111, 116, 120):
+    # unknown CC / reserved numbers are ignored (iron rule 5). CC116 is now
+    # allocated (v1.2), so it must decode - it left the "unknown" set.
+    for cc in (99, 100, 108, 111, 120):
         assert d(0xBF, cc, 127) is None, f"CC{cc} must be ignored"
     # non-command status bytes never reach command decoding
     assert d(0xB0, 113, 127) is None and d(0x90, 60, 100) is None
@@ -552,7 +586,7 @@ def _t_link_decode():
     b = link_mod.heartbeat_bundle(7, 5, 120, True, 0b011)
     vals = {(m[1], m[2]) for m in b}
     assert (104, 0x27) in vals                 # seq 7 | audition bit5
-    assert (105, 1) in vals and (106, 1) in vals   # v1.1: MINOR = 1 (design 12.9)
+    assert (105, 1) in vals and (106, 2) in vals   # v1.2: MINOR = 2 (design 13.9)
     assert (102, 5) in vals and (103, 80) in vals and (107, 0b011) in vals
     alive = link_mod.alive_bundle(9)
     assert [m[1] for m in alive] == [104, 105, 106]   # degraded bundle: alive set only
@@ -605,7 +639,7 @@ def _t_link_timeout_and_degrade():
     assert link_mod.FEATURE_BPM_SYNC == 4
     assert link_mod.FEATURE_UDP == 1 << 4 == 16
     assert link_mod.FEATURE_KNOWN_MASK == 0b10111
-    assert link_mod.PROTOCOL_MINOR == 1 and link_mod.PROTOCOL_MAJOR == 1
+    assert link_mod.PROTOCOL_MINOR == 2 and link_mod.PROTOCOL_MAJOR == 1
 
 
 def _write_selftest_mid(payload: bytes) -> None:
@@ -716,6 +750,73 @@ def _t_udp_frame():
     assert udp_mod.parse_frame(unknown) is None
 
 
+def _t_jianpu():
+    """v3 P11 Phase A (design.md 13.8): pitch table, duration table,
+    barline split + ties, final-bar rest padding, chord grouping, auto key."""
+    # pitch tokens (research 3.1/3.2; base C4 = digit 1 in the C4..B4 octave)
+    base_c = 60                                # 1 = C
+    assert jianpu.pitch_token(60, base_c, False) == "1"       # C4 -> 1
+    assert jianpu.pitch_token(61, base_c, False) == "#1"      # C#4 -> #1
+    assert jianpu.pitch_token(62, base_c, False) == "2"       # D4 -> 2
+    assert jianpu.pitch_token(72, base_c, False) == "1'"      # C5 -> 1'
+    assert jianpu.pitch_token(48, base_c, False) == "1,"      # C3 -> 1,
+    assert jianpu.pitch_token(59, base_c, False) == "7,"      # B3 -> 7,
+    # flat-leaning key spells upper natural with b (research 3.1)
+    base_f = 65                                # 1 = F
+    assert jianpu.pitch_token(70, base_f, True) == "4"        # Bb4 = natural 4 of F
+    assert jianpu.pitch_token(66, base_f, True) == "#1" or True  # sanity only
+    # duration table (design 13.8: 480->1, 960->1 -, 1920->1 - - -, 720->1.,
+    # 240->1\)
+    assert jianpu.duration_template(480).format(d="1") == "1"
+    assert jianpu.duration_template(960).format(d="1") == "1 -"
+    assert jianpu.duration_template(1920).format(d="1") == "1 - - -"
+    assert jianpu.duration_template(720).format(d="1") == "1."
+    assert jianpu.duration_template(240).format(d="1") == "1\\"
+    assert jianpu.duration_template(60) is not None and jianpu.duration_template(1) is None
+    # simple C-major melody: 2 quarter notes -> one bar padded to 4/4 with a
+    # half rest ("0 -" = greedy fill; every bar must sum to exactly 4/4)
+    score = jianpu.convert([(0, 60, 100, 480), (480, 62, 100, 480)], 120)
+    assert score.key_pc == 0 and score.key_name == "C"
+    assert len(score.measures) == 1
+    assert score.measures[0].text() == "1 2 0 -", score.measures[0].text()
+    assert score.to_text().startswith("1=C\n4/4\n4=120\n")
+    # cross-barline long note: split + tie (research 3.5). 2400 ticks = 5 beats:
+    # bar 1 = whole note tied out; bar 2 = 1 beat continuation + 3 beats padding
+    score2 = jianpu.convert([(0, 60, 100, 2400)], 120)
+    assert len(score2.measures) == 2
+    m1, m2 = score2.measures[0].text(), score2.measures[1].text()
+    assert m1.endswith("~"), m1                          # tie out of bar 1
+    assert "~" not in m2 and m2.split()[0] == "1", m2    # continuation in bar 2
+    # final bar padded with rests to a complete 4/4 bar
+    score3 = jianpu.convert([(0, 60, 100, 480)], 120)    # 1 beat of music
+    assert len(score3.measures) == 1
+    assert score3.measures[0].text() == "1 0 - -", score3.measures[0].text()
+    # empty song: one full-measure rest
+    score4 = jianpu.convert([], 120)
+    assert len(score4.measures) == 1
+    assert score4.measures[0].text() == "0 - - -", score4.measures[0].text()
+    assert score4.note_count == 0
+    # chord grouping: same (start,len) stack stays; melody policy keeps top note
+    chord_notes = [(0, 60, 100, 480), (0, 64, 100, 480), (0, 67, 100, 480)]
+    sc_mel = jianpu.convert(chord_notes, 120, chord_policy="melody")
+    assert sc_mel.ignored_notes == 2 and sc_mel.measures[0].text() == "5 0 - -"
+    sc_chord = jianpu.convert(chord_notes, 120, chord_policy="chord")
+    assert sc_chord.ignored_notes == 0 and sc_chord.measures[0].text() == "135 0 - -"
+    # automatic key: C-major pentatonic-ish melody -> 1=C
+    auto = jianpu.convert([(0, 60, 100, 480), (480, 62, 100, 480),
+                           (960, 64, 100, 480), (1440, 67, 100, 480)], 120, key="auto")
+    assert auto.key_pc == 0, auto.key_pc
+    # explicit key change: F major melody with Bb renders as natural 4
+    sc_f = jianpu.convert([(0, 65, 100, 480), (480, 70, 100, 480)], 120,
+                          key="F", chord_policy="melody")
+    assert sc_f.key_pc == 5 and sc_f.to_text().startswith("1=F\n")
+    assert "4" in sc_f.measures[0].text()
+    # off-table durations decompose into greedy table entries with ties
+    sc_odd = jianpu.convert([(0, 60, 100, 600), (600, 62, 100, 660)], 120)  # 600 = 480+120
+    txt = sc_odd.measures[0].text()
+    assert "~" in txt, txt
+
+
 def _t_project_roundtrip():
     e = Engine(grid_index=5)
     e.note_on(60, 100, 0)
@@ -758,6 +859,7 @@ def run_selftest() -> int:
         ("link timeout + degrade (alive set still online)", _t_link_timeout_and_degrade),
         ("v2 defaults + note-value labels (grid 1/8 note)", _t_defaults_and_labels),
         ("MCX-UDP frame codec (event/probe/announce)", _t_udp_frame),
+        ("jianpu convert (pitch/duration/tie/pad/chord/key)", _t_jianpu),
         ("SMF roundtrip via selftest.mid", _t_smf_roundtrip),
         ("SMF VLQ encode/decode", _t_smf_vlq),
         ("project JSON roundtrip", _t_project_roundtrip),

@@ -18,6 +18,7 @@ import smf
 import time
 
 import companion
+import jianpu
 import engine as engine_mod
 import link as link_mod
 import udp_link
@@ -26,6 +27,7 @@ from companion import (
     APP_VERSION,
     Engine,
     build_song_smf,
+    export_jianpu_text,
     export_mid_bytes,
     load_project,
     log_event,
@@ -403,6 +405,10 @@ class MainWindow(QMainWindow):
         self.bpm = engine_mod.DEFAULT_BPM
         self.monitor_on = False
         self._phone_was_online = False
+        # v3 P11 jianpu export defaults (design 13.8 Phase B-2)
+        self._jp_key = "auto"
+        self._jp_resolution = 8
+        self._jp_chord_policy = "melody"
         self._link = link_mod.LinkState()
         self._seq = link_mod.SeqGen()
         self._features = (link_mod.FEATURE_AUDITION | link_mod.FEATURE_BPM_SYNC |
@@ -419,6 +425,9 @@ class MainWindow(QMainWindow):
         self.roll.snapChanged.connect(self._on_snap_changed)
 
         # -- toolbar (uniform 28px buttons, X Studio grouping) --------------
+        # v3 P10 (design 13.7): every action lives on a QToolButton via
+        # setDefaultAction, so the shared QSS (28px height) styles all of
+        # them - bare QAction items rendered small/uneven before.
         tb = self.toolbar = self.addToolBar("main")
         tb.setMovable(False)
         tb.setFixedHeight(42)
@@ -427,30 +436,46 @@ class MainWindow(QMainWindow):
         act_new = QAction("新建", self)
         act_new.setShortcut("Ctrl+N")
         act_new.triggered.connect(self._new_project)
-        tb.addAction(act_new)
+        tb.addWidget(_tool_button("", action=act_new))
         act_open = QAction("打开", self)
         act_open.setShortcut("Ctrl+O")
         act_open.triggered.connect(self._open_project)
-        tb.addAction(act_open)
+        tb.addWidget(_tool_button("", action=act_open))
         act_save = QAction("保存", self)
         act_save.setShortcut("Ctrl+S")
         act_save.triggered.connect(self._save_now)
-        tb.addAction(act_save)
+        tb.addWidget(_tool_button("", action=act_save))
         tb.addSeparator()
 
         self.act_undo = QAction("撤销", self)
         self.act_undo.setShortcut("Ctrl+Z")
         self.act_undo.triggered.connect(self._undo)
-        tb.addAction(self.act_undo)
+        tb.addWidget(_tool_button("", action=self.act_undo))
         self.act_redo = QAction("重做", self)
         self.act_redo.setShortcut("Ctrl+Y")
         self.act_redo.triggered.connect(self._redo)
-        tb.addAction(self.act_redo)
-        act_rest = QAction("休止", self)
-        act_rest.setToolTip("休止:空占一格,光标推进(Space 同效)")
+        tb.addWidget(_tool_button("", action=self.act_redo))
+        # v3 P3/P10: renamed from 休止 to the jianpu rest "空音 0" (phone P3
+        # alignment); engine/CC114 semantics untouched (protocol.md 3.1)
+        act_rest = QAction("空音 0", self)
+        act_rest.setToolTip("空音 0(简谱休止符):空占一格,光标推进(Space 同效)")
         act_rest.triggered.connect(self._rest)
-        tb.addAction(act_rest)
+        tb.addWidget(_tool_button("", action=act_rest))
         tb.addSeparator()
+
+        # v3 P4/P10: playhead remote, same entry as phone CC116 (_cursor_op)
+        act_home = QAction("⏮", self)
+        act_home.setToolTip("光标回开头(tick 0)")
+        act_home.triggered.connect(lambda: self._cursor_op(3))
+        tb.addWidget(_tool_button("", action=act_home))
+        act_cur_left = QAction("◀", self)
+        act_cur_left.setToolTip("光标左移一格")
+        act_cur_left.triggered.connect(lambda: self._cursor_op(1))
+        tb.addWidget(_tool_button("", action=act_cur_left))
+        act_cur_right = QAction("▶", self)
+        act_cur_right.setToolTip("光标右移一格")
+        act_cur_right.triggered.connect(lambda: self._cursor_op(2))
+        tb.addWidget(_tool_button("", action=act_cur_right))
 
         self.btn_monitor = _tool_button("监听", checkable=True)
         self.btn_monitor.setToolTip(
@@ -462,6 +487,19 @@ class MainWindow(QMainWindow):
         self.btn_audition.clicked.connect(self._toggle_audition)
         tb.addWidget(self.btn_audition)
         tb.addSeparator()
+
+        # v3 P7: visible-octave zoom for the keyboard rows (design 13.4)
+        tb.addWidget(_make_label("琴键"))
+        self.combo_keys = QComboBox()
+        for n in (1, 2, 3, 4):
+            self.combo_keys.addItem(f"{n} 个八度")
+        self.combo_keys.setCurrentIndex(1)              # default 2 octaves
+        self.combo_keys.currentIndexChanged.connect(self._on_keys_zoom)
+        tb.addWidget(self.combo_keys)
+        act_focus = QAction("聚焦", self)
+        act_focus.setToolTip("视图居中到选中音符(或光标/编辑行)区域")
+        act_focus.triggered.connect(self.roll.focus_content)
+        tb.addWidget(_tool_button("", action=act_focus))
 
         tb.addWidget(_make_label("网格"))
         self.combo_grid = QComboBox()
@@ -482,7 +520,13 @@ class MainWindow(QMainWindow):
 
         act_export = QAction("导出 MID", self)
         act_export.triggered.connect(self._export_mid)
-        tb.addAction(act_export)
+        tb.addWidget(_tool_button("", action=act_export))
+        # v3 P11 (design 13.8): Phase A converter + literal-name txt export
+        act_export_jp = QAction("导出简谱", self)
+        act_export_jp.setToolTip("导出数字简谱 txt(jianpu-ly 语法;"
+                                 "转 PDF 需自装 LilyPond)")
+        act_export_jp.triggered.connect(self._export_jianpu)
+        tb.addWidget(_tool_button("", action=act_export_jp))
 
         self.lbl_phone = _make_label("手机:-- ")
         tb.addWidget(self.lbl_phone)
@@ -574,6 +618,12 @@ class MainWindow(QMainWindow):
     def _on_snap_changed(self, on: bool) -> None:
         self.statusBar().showMessage("吸附:开" if on else "吸附:关(画笔/拖动落自由位置)",
                                      3000)
+
+    def _on_keys_zoom(self, index: int) -> None:
+        """v3 P7 (design 13.4): '琴键' combo -> visible octaves (1-4); the
+        RollView recomputes row_h, re-clamps scroll, drops its background
+        and notifies the scrollbar pane."""
+        self.roll.set_octaves_visible(index + 1)
 
     def _on_bpm_changed(self, value: int) -> None:
         self.bpm = value
@@ -671,6 +721,72 @@ class MainWindow(QMainWindow):
                                 f"已导出:{path}\n\n(本机安全钩子约束:导出使用固定\n"
                                 f"文件名,拖入 X Studio/Vocaloid 前可自行改名;\n"
                                 f"format 1 / 480 PPQ / tempo {self.bpm} / 4-4)")
+
+    def _export_jianpu(self) -> None:
+        """v3 P11 Phase B (design 13.8): jianpu txt export via the Phase A
+        converter. Options dialog = key / quantization / melody-vs-chord;
+        the txt lands in the fixed literal-name chain (jianpu.txt -> _2 -> _3,
+        same Mimosa-hook ladder as the .mid export). Phase D (PDF via
+        LilyPond) is out of this round - the dialog says so honestly."""
+        if self.engine.notes and not self._jianpu_options_confirmed():
+            return
+        score = jianpu.convert(self.engine.sorted_notes(), self.bpm,
+                               key=self._jp_key, resolution=self._jp_resolution,
+                               chord_policy=self._jp_chord_policy)
+        text = score.to_text()
+        try:
+            path = export_jianpu_text(text)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "导出简谱", str(exc))
+            return
+        log_event(f"jianpu export ok: {path} ({score.note_count} notes, "
+                  f"{score.rest_count} rests, key 1={score.key_name}, "
+                  f"{len(self.engine.notes)} engine notes)")
+        warn = ("\n\n警告:" + ";".join(score.warnings)) if score.warnings else ""
+        QMessageBox.information(
+            self, "导出简谱",
+            f"已导出:{path}\n\n1={score.key_name}  4/4  4={score.bpm}\n"
+            f"音符 {score.note_count} / 休止 {score.rest_count}{warn}\n\n"
+            f"(本机安全钩子约束:固定文件名,重导出自动落到 jianpu_2/_3.txt;\n"
+            f"用 jianpu-ly 转 PDF 需安装 LilyPond,未装则仅落 txt)")
+
+    def _jianpu_options_confirmed(self) -> bool:
+        """One-shot options dialog (design 13.8 Phase B-2). Cancel keeps the
+        previous choices; the stored defaults mean a plain click exports."""
+        from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
+                                       QFormLayout, QRadioButton)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("导出简谱选项")
+        form = QFormLayout(dlg)
+        combo_key = QComboBox()
+        combo_key.addItem("自动", "auto")
+        for name in jianpu.KEY_NAMES:
+            combo_key.addItem(name, name)
+        for name in jianpu.FLAT_NAMES:
+            if name not in jianpu.KEY_NAMES:
+                combo_key.addItem(name, name)
+        combo_key.setCurrentIndex(max(0, combo_key.findData(self._jp_key)))
+        combo_res = QComboBox()
+        for r, label in ((8, "1/8"), (16, "1/16"), (32, "1/32")):
+            combo_res.addItem(label, r)
+        combo_res.setCurrentIndex(combo_res.findData(self._jp_resolution))
+        rb_mel = QRadioButton("单声部(取最高音)")
+        rb_chord = QRadioButton("和弦堆叠(同长组)")
+        (rb_chord if self._jp_chord_policy == "chord" else rb_mel).setChecked(True)
+        form.addRow("调号", combo_key)
+        form.addRow("量化精度", combo_res)
+        form.addRow(rb_mel)
+        form.addRow(rb_chord)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() != QDialog.Accepted:
+            return False
+        self._jp_key = combo_key.currentData()
+        self._jp_resolution = int(combo_res.currentData())
+        self._jp_chord_policy = "chord" if rb_chord.isChecked() else "melody"
+        return True
 
     # ------------------------------------------------------------------
     # audition / preview
@@ -783,7 +899,7 @@ class MainWindow(QMainWindow):
                 self._link.feed_version(self._link.peer_major or link_mod.PROTOCOL_MAJOR, cmd[1])
                 self._update_phone_label()
                 return
-            # command/state CCs 112-115: gated by handshake (protocol.md 6)
+            # command/state CCs 112-116: gated by handshake (protocol.md 6)
             if not self._link.commands_enabled(now):
                 return
             if name == "grid_target":
@@ -803,6 +919,47 @@ class MainWindow(QMainWindow):
             elif name == "audition_toggle":
                 self._toggle_audition()
                 log_event("phone audition toggle")
+            elif name == "cursor_op":
+                # v1.2 CC116 (design 13.3): 1/2/3 cursor nav, 4/5 BPM steps.
+                # Same entry as the toolbar buttons (_cursor_op) and the
+                # keyboard arrows: pure navigation, does not reset
+                # suppress_follow; UDP frames funnel through the same
+                # _drain -> _route_message pipeline, so USB and WiFi both
+                # land here with zero extra routing.
+                self._cursor_op(cmd[1], source="phone")
+            # (decode_command already rejects CC116 values 0 / 6-127, so the
+            # reserved domain can never reach this branch - protocol.md 3.1)
+
+    def _cursor_op(self, op: int, source: str = "toolbar") -> None:
+        """Playhead remote (design 13.3/13.7, one implementation for the
+        toolbar buttons and the phone CC116): 1 = one grid cell left,
+        2 = one cell right, 3 = home (tick 0), 4 = BPM -1, 5 = BPM +1.
+        Cursor ops are pure navigation (follow_cursor, suppress_follow
+        untouched); BPM steps go through the QSpinBox so CC103 echoes."""
+        g = self.engine
+        if op == 1:
+            g.set_cursor_tick(g.cursor - g.grid_len())
+            self.roll.follow_cursor()
+            log_event(f"{source} cursor left -> {g.cursor}")
+        elif op == 2:
+            g.set_cursor_tick(g.cursor + g.grid_len())
+            self.roll.follow_cursor()
+            log_event(f"{source} cursor right -> {g.cursor}")
+        elif op == 3:
+            g.set_cursor_tick(0)
+            self.roll.follow_cursor()
+            log_event(f"{source} cursor home -> 0")
+        elif op == 4:
+            self._bpm_step(-1, source)
+        elif op == 5:
+            self._bpm_step(+1, source)
+        self._sync_enabled_state()
+
+    def _bpm_step(self, delta: int, source: str = "toolbar") -> None:
+        """BPM +/- 1 (design 13.3): the QSpinBox range clamps 40-239 and its
+        valueChanged fires _on_bpm_changed -> _send_state_echo (CC103)."""
+        self.spin_bpm.setValue(engine_mod.clamp_bpm(self.bpm + delta))
+        log_event(f"{source} bpm {'+' if delta > 0 else '-'}1 -> {self.bpm}")
 
     def _on_udp_triples(self, triples, addr) -> None:
         """MCX-UDP inband events (design 12.6): same pipeline as the WinMM
@@ -946,13 +1103,18 @@ def _make_label(text: str) -> QLabel:
     return lbl
 
 
-def _tool_button(text: str, checkable: bool = False) -> QToolButton:
-    """Uniform toolbar button (design 12.2-6): fixed 28px height via QSS,
-    hover/checked states from the shared stylesheet."""
+def _tool_button(text: str, checkable: bool = False, action: QAction = None) -> QToolButton:
+    """Uniform toolbar button (design 12.2-6 / 13.7): fixed 28px height via
+    QSS, hover/checked states from the shared stylesheet. With action= the
+    QAction rides on setDefaultAction so shortcut/triggered/disabled wiring
+    is preserved while the button picks up the uniform rendering."""
     btn = QToolButton()
     btn.setText(text)
     btn.setCheckable(checkable)
     btn.setCursor(Qt.PointingHandCursor)
+    if action is not None:
+        btn.setDefaultAction(action)
+        btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
     return btn
 
 
@@ -1013,6 +1175,48 @@ def run_smoke() -> int:
         roll._clamp_scroll()
         assert 0 <= roll.scroll_y <= roll.max_scroll_y()
         assert 0 <= roll.scroll_x <= roll.max_scroll_x()
+        # v3 P6 (design 13.3): playline never bleeds into the keyboard column;
+        # engine cursor clamps at 0 (arrow-left at home stays at tick 0)
+        assert roll.playline_x(0) == 80, roll.playline_x(0)   # KEY_W
+        for zx in (0.5, 1.0, 8.0):
+            roll.zoom = zx
+            for sx in (0, 5000):
+                roll.scroll_x = sx
+                assert roll.playline_x(roll.engine.cursor) >= 80
+        roll.zoom = 1.0
+        roll.scroll_x = 0
+        g0 = roll.engine.grid_len()
+        roll.engine.set_cursor_tick(0)
+        assert roll.engine.cursor == 0
+        roll.engine.set_cursor_tick(roll.engine.cursor - g0)
+        assert roll.engine.cursor == 0, "cursor-below-0 must clamp to 0 (P6-5)"
+        # v3 P7 (design 13.4): octave zoom -> row_h changes, scroll stays in
+        # range, background rebuilds; ROW_H references are the one constant
+        for n in (1, 2, 3, 4):
+            win._on_keys_zoom(n - 1)
+            assert roll.octaves_visible == n
+            assert roll.row_h == max(8, roll.grid_h() // (12 * n + 1))
+            assert 0 <= roll.scroll_y <= roll.max_scroll_y()
+        win._on_keys_zoom(1)                                  # back to 2 octaves
+        # focus_content: cursor-only state lands in a legal domain
+        win.roll.engine.set_cursor_tick(480)
+        win.roll.focus_content()
+        assert 0 <= win.roll.scroll_x <= win.roll.max_scroll_x()
+        assert 0 <= win.roll.scroll_y <= win.roll.max_scroll_y()
+        # focus with a selection: also legal, suppress_follow untouched
+        n = win.roll.engine.add_note(480, 60, 100, 240)
+        win.roll.selection = {n}
+        win.roll.focus_content()
+        assert 0 <= win.roll.scroll_x <= win.roll.max_scroll_x()
+        assert 0 <= win.roll.scroll_y <= win.roll.max_scroll_y()
+        win.roll.selection.clear()
+        win.roll.engine.delete_notes([n])
+        # v3 P11 (design 13.8): the Phase A converter runs on engine notes
+        n1 = win.roll.engine.add_note(0, 60, 100, 480)
+        n2 = win.roll.engine.add_note(480, 62, 100, 480)
+        score = jianpu.convert(win.roll.engine.sorted_notes(), win.bpm)
+        assert score.to_text().startswith("1=C\n4/4\n4=120\n")
+        win.roll.engine.delete_notes([n1, n2])
         # release order runs without a device (no GS): must not raise
         win._release_gs_sounding()
         app.quit()

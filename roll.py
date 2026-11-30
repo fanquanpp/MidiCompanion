@@ -1,10 +1,17 @@
-"""Piano roll widget (PySide6, design.md section 7).
+"""Piano roll widget (PySide6, design.md sections 7 / 12.2 / 13.3-13.6).
 
-One widget holds the keyboard column (w64), the ruler (h24) and the main
+One widget holds the keyboard column (w80), the ruler (h24) and the main
 grid area. Background y-structure (rows, octave lines, keyboard) is cached
-in a QPixmap keyed by (width, height); time lines, notes, ghost notes,
-cursor, playhead and rubber band are overlaid every frame (measured budget:
-full repaint of the benchmark scene took ~1.19 ms, design.md section 3).
+in a QPixmap keyed by (width, height, scroll_x, scroll_y, row_h); time
+lines, notes, ghost notes, cursor, playhead and rubber band are overlaid
+every frame (measured budget: full repaint of the benchmark scene took
+~1.19 ms, design.md section 3).
+
+v3 (design section 13): row height is zoomable (P7, 1-4 visible octaves),
+the keyboard column gets a realistic 3D rendering with a pressed-state
+overlay (P8), every C key carries a light-red dot and the ruler carries
+beat numbers (P9), and the cursor/audition playhead lines are clamped to
+the keyboard-column right edge so they can never bleed into it (P6).
 
 Pure view: all note data lives in engine.Engine; edits go through engine
 methods (each pushing undo entries). Timestamps/MIDI never enter here.
@@ -15,10 +22,12 @@ from __future__ import annotations
 from engine import Engine, PPQ
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QGridLayout, QScrollBar, QWidget
 
-ROW_H = 16
+DEFAULT_ROW_H = 16        # v3 P7: kept as the fallback/minimum-history value; the
+                          # live row height is RollView.row_h (default 2 visible
+                          # octaves -> ~29px in the 1280x760 window)
 KEY_W = 80                # v2: 64 -> 80 (X Studio keyboard column ~78px, design 12.2)
 RULER_H = 24
 TOP_PITCH = 84          # C6
@@ -52,16 +61,29 @@ COL_TEXT = QColor("#C8CDD6")
 COL_RULER_BG = QColor("#1B1D21")
 COL_GHOST = QColor(91, 141, 239, 102)               # note color at 40%
 COL_RUBBER = QColor(255, 255, 255, 30)
-COL_KEY_WHITE = QColor("#F3F1EC")
-COL_KEY_BLACK = QColor("#17191F")
+# v3 P8 realistic keyboard column (design 13.5): strong black/white contrast,
+# vertical gradients (enabled at row_h >= 20), 1px edge highlights
+COL_KEY_WHITE = QColor("#FAF8F3")
+COL_KEY_BLACK = QColor("#0B0D11")
+COL_KEY_DIVIDER = QColor("#23262B")                 # 1-2px line between key blocks
+COL_KEY_W_TOP = QColor("#FBFAF7")                   # white-key gradient top
+COL_KEY_W_BOT = QColor("#E7E4DC")                   # white-key gradient bottom
+COL_KEY_W_SHADOW = QColor("#C9C5BB")                # white-key bottom 1px shadow
+COL_KEY_B_TOP = QColor("#2A2E38")                   # black-key gradient top
+COL_KEY_B_HL = QColor("#3A4048")                    # black-key top 1px highlight
+COL_PRESSED = QColor(91, 141, 239, 102)             # pressed-state overlay (40% blue,
+                                                    # same family as COL_GHOST, 13.5-3)
 COL_KEY_ACCENT = QColor("#5B8DEF")                  # C3-C5 highlight outline
 COL_GRID_BG = QColor("#17181B")
 # v2 full note-name labels (design 12.2: white keys letter+octave, black keys
 # C#4 style at ~0.75x font, brightened gray on the black background)
 SHOW_BLACK_LABELS = True
 PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-COL_KEY_TEXT_W = QColor("#3A3F46")                  # label on white keys (dark)
+COL_KEY_TEXT_W = QColor("#2E3238")                  # label on white keys (dark, v3 13.5-4)
 COL_KEY_TEXT_B = QColor("#9AA0AA")                  # label on black keys (brightened gray)
+# v3 P9 (design 13.6): C(do) key light-red dot + ruler beat numbers
+COL_C_DOT = QColor("#D96A6A")                       # light-red dot on every C key
+COL_BEAT_NUM = QColor("#6B7078")                    # ruler beat numbers 2/3/4
 
 
 def _is_black(pitch: int) -> bool:
@@ -92,6 +114,13 @@ class RollView(QWidget):
         self.paint_velocity = 100
         self.snap = True              # ~ toggles (design 12.5); Alt = temporary bypass
         self.suppress_follow = False  # manual vertical scroll pauses auto-follow (12.2-4)
+        # v3 P7 (design 13.4): zoomable row height. octaves_visible is the user
+        # choice (1-4, default 2 octaves); row_h is recomputed from it on every
+        # resize so the choice stays meaningful as the window grows/shrinks.
+        self.octaves_visible = 2
+        self.row_h = DEFAULT_ROW_H
+        # v3 P8 (design 13.5-3): keyboard-column pressed state for the overlay
+        self.pressed_pitch = None
         self._bg = None
         self._bg_key = None
         self._drag = None
@@ -110,13 +139,30 @@ class RollView(QWidget):
     def grid_h(self) -> int:
         return max(1, self.height() - RULER_H)
 
+    def _apply_row_h(self) -> None:
+        """Row height from the visible-octave choice (design 13.4):
+        12*n + 1 rows (n octaves + the top C), 8px floor."""
+        n = max(1, min(4, int(self.octaves_visible)))
+        self.row_h = max(8, self.grid_h() // (12 * n + 1))
+
+    def set_octaves_visible(self, n: int) -> None:
+        """Toolbar '琴键' combo entry (design 13.4): switch the visible-octave
+        zoom level, re-clamp the scroll range, invalidate the background and
+        notify the scrollbar pane."""
+        self.octaves_visible = max(1, min(4, int(n)))
+        self._apply_row_h()
+        self._clamp_scroll()
+        self._bg = None               # bg cache key includes row_h, but be explicit
+        self.update()
+        self.viewportChanged.emit()
+
     def _center_vertically(self) -> None:
         view = max(1, self.height() - RULER_H)
-        y_center_c4 = (TOP_PITCH - 60) * ROW_H
+        y_center_c4 = (TOP_PITCH - 60) * self.row_h
         self.scroll_y = max(0, min(self.max_scroll_y(), y_center_c4 - view // 2))
 
     def max_scroll_y(self) -> int:
-        return max(0, N_ROWS * ROW_H - self.grid_h())
+        return max(0, N_ROWS * self.row_h - self.grid_h())
 
     def max_scroll_x(self) -> float:
         end = max(self.engine.song_end_tick(), self.engine.cursor) + BAR_TICKS * 2
@@ -128,12 +174,18 @@ class RollView(QWidget):
     def tick_to_x(self, tick: float) -> float:
         return KEY_W + tick * self.ppt() - self.scroll_x
 
+    def playline_x(self, tick: float) -> int:
+        """v3 P6 (design 13.3): the play/cursor line x, clamped so its 2px body
+        never bleeds into the keyboard column (x < KEY_W was reachable at
+        cursor=0 / scroll_x=0: tick_to_x(0) - 1 = KEY_W - 1)."""
+        return max(KEY_W, int(self.tick_to_x(tick)) - 1)
+
     def y_to_pitch(self, y: float) -> int:
-        row = int((y - RULER_H + self.scroll_y) // ROW_H)
+        row = int((y - RULER_H + self.scroll_y) // self.row_h)
         return TOP_PITCH - row
 
     def pitch_to_y(self, pitch: int) -> float:
-        return RULER_H + (TOP_PITCH - pitch) * ROW_H - self.scroll_y
+        return RULER_H + (TOP_PITCH - pitch) * self.row_h - self.scroll_y
 
     def _clamp_scroll(self) -> None:
         self.scroll_x = max(0.0, min(self.max_scroll_x(), self.scroll_x))
@@ -182,9 +234,9 @@ class RollView(QWidget):
             self._clamp_scroll()
         if not self.suppress_follow:
             cy = self.pitch_to_y(self.edit_row)
-            if cy < RULER_H or cy > self.height() - ROW_H:
+            if cy < RULER_H or cy > self.height() - self.row_h:
                 self.scroll_y = max(0, min(self.max_scroll_y(),
-                                           (TOP_PITCH - self.edit_row) * ROW_H - self.grid_h() // 2))
+                                           (TOP_PITCH - self.edit_row) * self.row_h - self.grid_h() // 2))
                 self.viewportChanged.emit()
         self.update()
 
@@ -197,48 +249,75 @@ class RollView(QWidget):
         # scroll position - the keyboard column / row stripes are baked into
         # the pixmap, so without scroll in the key the keyboard stayed on
         # stale pixels after any vertical scroll ("roll keys don't follow").
-        key = (self.width(), self.height(), int(self.scroll_x), int(self.scroll_y))
+        # v3 P7 (design 13.4): row_h joined the key as well, so any future
+        # path that forgets to drop _bg on a zoom change still cannot reuse
+        # a stale row-height background.
+        key = (self.width(), self.height(), int(self.scroll_x), int(self.scroll_y),
+               self.row_h)
         if self._bg is not None and self._bg_key == key:
             return
         w, h = max(1, self.width()), max(1, self.height())
         pm = QPixmap(w, h)
         pm.fill(COL_GRID_BG)
         p = QPainter(pm)
+        row_h = self.row_h
         # pitch rows across the grid area
         for row in range(N_ROWS):
             pitch = TOP_PITCH - row
-            y = row * ROW_H
-            if y - self.scroll_y > h or y - self.scroll_y + ROW_H < RULER_H:
+            y = row * row_h
+            if y - self.scroll_y > h or y - self.scroll_y + row_h < RULER_H:
                 continue
-            p.fillRect(QRect(KEY_W, y + RULER_H - self.scroll_y, w - KEY_W, ROW_H),
+            p.fillRect(QRect(KEY_W, y + RULER_H - self.scroll_y, w - KEY_W, row_h),
                        COL_ROW_BLACK if _is_black(pitch) else COL_ROW_WHITE)
             if pitch % 12 == 0:                      # octave C line, bold
-                p.fillRect(QRect(KEY_W, y + RULER_H - self.scroll_y + ROW_H - 1, w - KEY_W, 2),
+                p.fillRect(QRect(KEY_W, y + RULER_H - self.scroll_y + row_h - 1, w - KEY_W, 2),
                            COL_LINE_C)
-        # keyboard column
-        p.fillRect(QRect(0, RULER_H, KEY_W, h - RULER_H), QColor("#101114"))
+        # keyboard column (v3 P8 realistic keys, design 13.5): the divider
+        # color fills the block gaps; gradients kick in from 20px row height
+        p.fillRect(QRect(0, RULER_H, KEY_W, h - RULER_H), COL_KEY_DIVIDER)
+        grad = row_h >= 20
         for row in range(N_ROWS):
             pitch = TOP_PITCH - row
-            y = RULER_H + row * ROW_H - self.scroll_y
-            if y > h or y + ROW_H < RULER_H:
+            y = RULER_H + row * row_h - self.scroll_y
+            if y > h or y + row_h < RULER_H:
                 continue
             black = _is_black(pitch)
-            color = COL_KEY_BLACK if black else COL_KEY_WHITE
-            p.fillRect(QRect(2, y + 1, KEY_W - 6, ROW_H - 2), color)
+            block = QRect(2, y + 1, KEY_W - 6, row_h - 2)
+            if grad:                                  # vertical gradient per row
+                g = QLinearGradient(0, block.top(), 0, block.bottom())
+                if black:
+                    g.setColorAt(0.0, COL_KEY_B_TOP)
+                    g.setColorAt(1.0, COL_KEY_BLACK)
+                else:
+                    g.setColorAt(0.0, COL_KEY_W_TOP)
+                    g.setColorAt(1.0, COL_KEY_W_BOT)
+                p.fillRect(block, QBrush(g))
+                if black:                             # top 1px highlight
+                    p.fillRect(QRect(block.left(), block.top(),
+                                     block.width(), 1), COL_KEY_B_HL)
+                else:                                 # bottom 1px shadow
+                    p.fillRect(QRect(block.left(), block.bottom(),
+                                     block.width(), 1), COL_KEY_W_SHADOW)
+            else:                                     # small rows: flat fallback
+                p.fillRect(block, COL_KEY_BLACK if black else COL_KEY_WHITE)
             if 48 <= pitch <= 72:                    # C3..C5 accent outline
                 p.setPen(QPen(COL_KEY_ACCENT, 1))
                 p.setBrush(Qt.NoBrush)
-                p.drawRect(QRect(2, y + 1, KEY_W - 6, ROW_H - 2))
+                p.drawRect(block)
+            if pitch % 12 == 0:                      # v3 P9: light-red dot on C(do)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(COL_C_DOT))
+                p.drawEllipse(QPoint(10, y + row_h // 2), 3, 3)
             label = f"{PITCH_NAMES[pitch % 12]}{pitch // 12 - 1}"
             if not black:                            # every white key: letter + octave
                 p.setPen(COL_KEY_TEXT_W)
                 p.setFont(QFont("Segoe UI", 8))
-                p.drawText(QRect(0, y, KEY_W - 8, ROW_H), Qt.AlignRight | Qt.AlignVCenter,
+                p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
                            label)
             elif SHOW_BLACK_LABELS:                  # black keys: C#4 style, 0.75x font
                 p.setPen(COL_KEY_TEXT_B)
                 p.setFont(QFont("Segoe UI", 6))
-                p.drawText(QRect(0, y, KEY_W - 8, ROW_H), Qt.AlignRight | Qt.AlignVCenter,
+                p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
                            label)
         p.end()
         self._bg = pm
@@ -274,7 +353,7 @@ class RollView(QWidget):
                 continue
             y = self.pitch_to_y(pitch)
             x0, x1 = self.tick_to_x(start), self.tick_to_x(start + ln)
-            rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), ROW_H - 3)
+            rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), self.row_h - 3)
             self._paint_note(p, rect, selected=(start, pitch, vel, ln) in self.selection,
                              ghost=False)
 
@@ -285,26 +364,36 @@ class RollView(QWidget):
                 x0, x1 = self.tick_to_x(grp.target), self.tick_to_x(grp.target + grp.locked_len)
                 if x1 < KEY_W or x0 > w:
                     continue
-                rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), ROW_H - 3)
+                rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), self.row_h - 3)
                 self._paint_note(p, rect, selected=False, ghost=True)
 
-        # cursor cell highlight + vertical line (design 7.1)
-        cx = self.tick_to_x(g.cursor)
+        # cursor cell highlight + vertical line (design 7.1; v3 P6 clamping:
+        # at cursor=0 / scroll_x=0 the raw x-1 = KEY_W-1 put 1px of the line
+        # inside the keyboard column - both are pinned to >= KEY_W now)
+        cx = max(self.tick_to_x(g.cursor), float(KEY_W))
         cell_w = g.grid_len() * ppt
-        p.fillRect(QRectF(cx, self.pitch_to_y(self.edit_row), cell_w, ROW_H), COL_CURSOR_CELL)
-        p.fillRect(QRect(int(cx) - 1, RULER_H, 2, h - RULER_H), COL_CURSOR)
+        p.fillRect(QRectF(cx, self.pitch_to_y(self.edit_row), cell_w, self.row_h),
+                   COL_CURSOR_CELL)
+        p.fillRect(QRect(self.playline_x(g.cursor), RULER_H, 2, h - RULER_H), COL_CURSOR)
 
-        # playhead during audition
+        # playhead during audition (same clamp as the cursor line, v3 P6)
         if self.playhead is not None:
-            px = self.tick_to_x(self.playhead)
+            px = max(self.tick_to_x(self.playhead), float(KEY_W))
             p.fillRect(QRect(int(px), RULER_H, 2, h - RULER_H), COL_NOTE_BORDER)
+
+        # pressed-key overlay (v3 P8, design 13.5-3): drawn in paintEvent, never
+        # into the cached background, so it cannot invalidate the pixmap
+        if self.pressed_pitch is not None:
+            py = self.pitch_to_y(self.pressed_pitch)
+            if py + self.row_h > RULER_H and py < h:
+                p.fillRect(QRect(2, int(py) + 1, KEY_W - 6, self.row_h - 2), COL_PRESSED)
 
         # drag preview (move/resize ghosts already drawn via offset below)
         if self._drag and self._drag["kind"] in ("move", "resize"):
             for orig, cur in self._drag["preview"].items():
                 y = self.pitch_to_y(cur[1])
                 x0, x1 = self.tick_to_x(cur[0]), self.tick_to_x(cur[0] + cur[3])
-                rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), ROW_H - 3)
+                rect = QRectF(x0 + 1, y + 1, max(3.0, x1 - x0 - 2), self.row_h - 3)
                 self._paint_note(p, rect, selected=True, ghost=True)
 
         # rubber band
@@ -319,6 +408,12 @@ class RollView(QWidget):
         p.fillRect(QRect(0, 0, w, RULER_H), COL_RULER_BG)
         p.setFont(QFont("Segoe UI", 8))
         bar = max(1, int(t_left) // BAR_TICKS)
+        # v3 P9 (design 13.6): beat numbers 2/3/4 next to the beat ticks (beat 1
+        # shares the bar line with the bar number, so it is not drawn). The 40px
+        # spacing guard is defensive only: BASE_PX_PER_TICK * BEAT_TICKS is
+        # 448px even at ZOOM_MIN, so the numbers always show in the current
+        # zoom domain.
+        show_beat_nums = BEAT_TICKS * ppt >= 40.0
         while bar * BAR_TICKS <= t_right:
             x = self.tick_to_x(bar * BAR_TICKS)
             p.fillRect(QRect(int(x), 0, 1, RULER_H), COL_BAR)
@@ -328,6 +423,11 @@ class RollView(QWidget):
             for beat in range(1, 4):
                 bx = self.tick_to_x(bar * BAR_TICKS + beat * BEAT_TICKS)
                 p.fillRect(QRect(int(bx), RULER_H - 6, 1, 6), COL_BEAT)
+                if show_beat_nums:
+                    p.setPen(COL_BEAT_NUM)
+                    p.setFont(QFont("Segoe UI", 7))
+                    p.drawText(QRect(int(bx) + 3, 2, 24, RULER_H - 8),
+                               Qt.AlignLeft | Qt.AlignVCenter, f"{beat + 1}")
             bar += 1
         p.fillRect(QRect(0, RULER_H - 1, KEY_W, 1), COL_BAR)
         p.end()
@@ -344,7 +444,10 @@ class RollView(QWidget):
 
     def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt naming)
         """Full-resize adaptation (design 12.2-5): re-clamp the scroll range so
-        nothing can go out of bounds, drop the stale background, notify bars."""
+        nothing can go out of bounds, drop the stale background, notify bars.
+        v3 P7: also recompute row_h from the visible-octave choice, so the
+        zoom level stays meaningful as the window grows/shrinks."""
+        self._apply_row_h()
         self._clamp_scroll()
         self.viewportChanged.emit()
         super().resizeEvent(ev)
@@ -383,6 +486,7 @@ class RollView(QWidget):
                 pitch = self.y_to_pitch(y)
                 if BOT_PITCH <= pitch <= TOP_PITCH:
                     self._drag = {"kind": "preview", "pitch": pitch}
+                    self.pressed_pitch = pitch         # v3 P8: pressed-state overlay
                     self.previewNote.emit(pitch, True)
                 return
             if y < RULER_H:                            # ruler click locates too
@@ -439,6 +543,8 @@ class RollView(QWidget):
                 self.previewNote.emit(d["pitch"], False)
                 self.previewNote.emit(pitch, True)
                 d["pitch"] = pitch
+                self.pressed_pitch = pitch             # overlay follows the slide
+                self.update()
             return
         if d["kind"] in ("rubber", "rubdel"):
             d["cur"] = (x, y)
@@ -456,7 +562,7 @@ class RollView(QWidget):
             return
         g = self.engine.grid_len()
         d_ticks = (x - d["start"][0]) / self.ppt()
-        d_pitch = -int(round((y - d["start"][1]) / ROW_H))
+        d_pitch = -int(round((y - d["start"][1]) / self.row_h))
         if d["kind"] == "move":
             if not (ev.modifiers() & Qt.AltModifier):   # Alt = temporary no-snap
                 d_ticks = int(round(d_ticks / g)) * g
@@ -486,6 +592,8 @@ class RollView(QWidget):
         self._drag = None
         if d["kind"] == "preview":
             self.previewNote.emit(d["pitch"], False)
+            self.pressed_pitch = None                 # v3 P8: overlay released
+            self.update()
             return
         if d["kind"] == "rubdel":
             if self.selection:
@@ -513,8 +621,8 @@ class RollView(QWidget):
         out = []
         for start, pitch, vel, ln in self.engine.notes:
             x0, x1 = self.tick_to_x(start), self.tick_to_x(start + ln)
-            y0, y1 = self.pitch_to_y(pitch), self.pitch_to_y(pitch) + ROW_H
-            if QRectF(min(x0, x1), y0, abs(x1 - x0), ROW_H).intersects(QRectF(rect)):
+            y0, y1 = self.pitch_to_y(pitch), self.pitch_to_y(pitch) + self.row_h
+            if QRectF(min(x0, x1), y0, abs(x1 - x0), self.row_h).intersects(QRectF(rect)):
                 out.append((start, pitch, vel, ln))
         return out
 
@@ -532,7 +640,7 @@ class RollView(QWidget):
             self.zoom = max(ZOOM_MIN, min(ZOOM_MAX, self.zoom * factor))
             self.set_scroll_x(anchor_tick * self.ppt() - (x - KEY_W))
         elif mods & Qt.ShiftModifier:                       # vertical (manual: pauses follow)
-            self.set_scroll_y(self.scroll_y - int(d.y() / 120 * 3 * ROW_H), user=True)
+            self.set_scroll_y(self.scroll_y - int(d.y() / 120 * 3 * self.row_h), user=True)
         else:                                               # horizontal
             self.set_scroll_x(self.scroll_x + (d.y() + d.x()) / 120 * 60)
         self.update()
@@ -605,6 +713,30 @@ class RollView(QWidget):
     # external hooks (app.py)
     # ------------------------------------------------------------------
 
+    def focus_content(self) -> None:
+        """v3 P7 (design 13.4) toolbar '聚焦' entry: center the view on the
+        selection (midpoint of its time span / average pitch) or, with no
+        selection, on the cursor tick / edit row. Pure navigation - like
+        left/right keys it must NOT reset suppress_follow (12.2-4)."""
+        self._clamp_scroll()
+        if self.selection:
+            starts = [n[0] for n in self.selection]
+            ends = [n[0] + n[3] for n in self.selection]
+            anchor_tick = (min(starts) + max(ends)) / 2.0
+            avg_pitch = sum(n[1] for n in self.selection) / len(self.selection)
+        else:
+            anchor_tick = float(self.engine.cursor)
+            avg_pitch = float(self.edit_row)
+        self.scroll_x = max(0.0, anchor_tick * self.ppt() - (self.width() - KEY_W) / 2.0)
+        self._clamp_scroll()
+        row = max(BOT_PITCH, min(TOP_PITCH, int(round(avg_pitch))))
+        cy = self.pitch_to_y(row)
+        if cy < RULER_H or cy > self.height() - self.row_h:
+            self.scroll_y = max(0, min(self.max_scroll_y(),
+                                       (TOP_PITCH - row) * self.row_h - self.grid_h() // 2))
+            self.viewportChanged.emit()
+        self.update()
+
     def set_playhead(self, tick) -> None:
         self.playhead = tick
         self.update()
@@ -644,7 +776,7 @@ class RollPane(QWidget):
         self.roll = RollView(engine)
         self.vbar = QScrollBar(Qt.Orientation.Vertical)
         self.hbar = QScrollBar(Qt.Orientation.Horizontal)
-        for bar, step in ((self.vbar, ROW_H), (self.hbar, 60)):
+        for bar, step in ((self.vbar, DEFAULT_ROW_H), (self.hbar, 60)):
             bar.setSingleStep(step)
             bar.setPageStep(200)
         self.vbar.setRange(0, 0)
@@ -676,6 +808,8 @@ class RollPane(QWidget):
     # -- view -> bars -------------------------------------------------------
 
     def _sync_bars(self) -> None:
+        # v3 P7: the vertical single step follows the live row height
+        self.vbar.setSingleStep(max(1, self.roll.row_h))
         for bar, value, vmax, page in (
                 (self.vbar, self.roll.scroll_y, self.roll.max_scroll_y(),
                  max(1, self.roll.grid_h())),

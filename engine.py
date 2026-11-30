@@ -244,9 +244,11 @@ class Engine:
 
     def set_cursor_tick(self, tick: int) -> int:
         """单击定位:A = floor(tick / gridLen) * gridLen,允许回退。
-        导航类操作,不可撤销(§6.4)。"""
+        导航类操作,不可撤销(§6.4)。v3(P6-5,design §13.3):钳 ≥0——键盘 ←
+        在 cursor=0 时原会得负光标,负值会让卷帘播放线被边界钳制钉在键盘列右缘、
+        视觉上误似 cursor=0;tick 域本就是 [0,∞),钳 0 同时修 ←/▶/⏮ 三条路径。"""
         step = self.grid_len()
-        self.cursor = (int(tick) // step) * step
+        self.cursor = max(0, (int(tick) // step) * step)
         return self.cursor
 
     def set_grid(self, index: int) -> bool:

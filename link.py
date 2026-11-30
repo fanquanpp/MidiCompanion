@@ -1,6 +1,6 @@
 """MidiCompanion 协议层(纯逻辑,仅标准库)。
 
-依据:docs/protocol.md(spec_version 1.0)。号码段 CC102-119(设计阶段已把
+依据:docs/protocol.md(spec_version 1.2)。号码段 CC102-119(设计阶段已把
 原型 CC70-74 / CC80-83 迁出 GM2 Sound Controller / GP 5-8 冲突区,见
 protocol.md §2)。本模块只做编解码与状态机:字节三元组进、语义命令出;
 时间戳(ms)由调用方注入。不 import PySide6 / winmm / engine / smf。
@@ -21,7 +21,8 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 
 PROTOCOL_MAJOR = 1
-PROTOCOL_MINOR = 1             # v1.1:新增 UDP 传输层 + CC107 bit4(纯新增,design §12.9)
+PROTOCOL_MINOR = 2             # v1.2:启用空闲位 CC116 光标/BPM 遥控(纯新增,design §13.9);
+                               # v1.1 = UDP 传输层 + CC107 bit4
 ALIVE_TIMEOUT_MS = 3000        # 存活集缺席 3 秒(3 个周期)判离线(§5.3)
 
 CH_CMD = 0x0F                  # 通道 16(0 起)
@@ -31,9 +32,12 @@ PULSE = 127                    # 脉冲类命令的按下值(0 = 抬起,忽略)
 # 手机 → 电脑(ch16,电脑在 midiIn 上收到)
 CC_GRID_TARGET = 112           # 0-9 = 目标档索引;10-127 保留:一律忽略、不得钳位
 CC_UNDO = 113                  # 127 = 脉冲
-CC_REST = 114                  # 127 = 脉冲
+CC_REST = 114                  # 127 = 脉冲(手机端 UI 名「空音 0」,语义一字不动)
 CC_AUDITION_TOGGLE = 115       # 127 = 脉冲 toggle
-CC_PHONE_FEATURE_RESERVED = 116  # v1.0 未用(预留意向:手机 feature 掩码)
+CC_CURSOR_CTRL = 116           # v1.2 光标/BPM 遥控:1=◀左移格 2=▶右移格 3=⏮回0
+                               # 4=BPM-1 5=BPM+1;0=抬起,6-127 保留:忽略不钳位
+                               # (原 v1.0/v1.1「预留:手机 feature 掩码」意向作废,
+                               #  protocol.md §3.1;手机→电脑方向号段自此用尽)
 CC_PHONE_HEARTBEAT = 117       # bit0-3 seq;bit4 发送失败标志;bit5 键盘活动(信息位)
 CC_PROTO_MAJOR_P2C = 118
 CC_PROTO_MINOR_P2C = 119
@@ -99,9 +103,11 @@ def decode_command(status: int, cc: int, value: int):
     返回形态:
       ("grid_target", 0-9)        CC112;10-127 保留域 → None,绝不钳位(§3.1)
       ("undo",) / ("rest",) / ("audition_toggle",)   CC113/114/115,仅 127 脉冲
+      ("cursor_op", 1-5)          CC116:v1.2 光标/BPM 遥控(1=◀ 2=▶ 3=⏮ 4=BPM-1
+                                  5=BPM+1);0 与 6-127 保留域 → None,绝不钳位(§3.1)
       ("phone_hb", seq, send_fail, keys_active)      CC117
       ("proto_major", v) / ("proto_minor", v)        CC118/119
-    未知 CC(含未来 MINOR 新增号、116 保留号)一律 None——前向兼容基石(铁律 5)。
+    未知 CC(含未来 MINOR 新增号)一律 None——前向兼容基石(铁律 5)。
     注意:CC123 由 is_all_notes_off 在进入本函数之前路由,永不到这里。
     """
     if not is_command_status(status):
@@ -116,6 +122,10 @@ def decode_command(status: int, cc: int, value: int):
         return ("rest",) if value == PULSE else None
     if cc == CC_AUDITION_TOGGLE:
         return ("audition_toggle",) if value == PULSE else None
+    if cc == CC_CURSOR_CTRL:
+        if value in (1, 2, 3, 4, 5):
+            return ("cursor_op", value)
+        return None                          # 抬起 0 / 保留域 6-127:忽略,不钳位
     if cc == CC_PHONE_HEARTBEAT:
         return ("phone_hb", value & 0x0F, bool(value & 0x10), bool(value & 0x20))
     if cc == CC_PROTO_MAJOR_P2C:
