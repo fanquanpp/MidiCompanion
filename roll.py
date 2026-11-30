@@ -23,7 +23,7 @@ from engine import Engine, PPQ
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QGridLayout, QScrollBar, QWidget
+from PySide6.QtWidgets import QApplication, QGridLayout, QScrollBar, QWidget
 
 DEFAULT_ROW_H = 16        # v3 P7: kept as the fallback/minimum-history value; the
                           # live row height is RollView.row_h (default 2 visible
@@ -75,6 +75,30 @@ COL_PRESSED = QColor(91, 141, 239, 102)             # pressed-state overlay (40%
                                                     # same family as COL_GHOST, 13.5-3)
 COL_KEY_ACCENT = QColor("#5B8DEF")                  # C3-C5 highlight outline
 COL_GRID_BG = QColor("#17181B")
+# v4 F4 (design.md 14.4): JDXI-Editor (MIT) stroke/press-bar parameters +
+# Noteahead (GPL: numbers translated, no code copied) 4-stop gradient values.
+# White-key gradient stops (base = white): top edge 1.12x darker, 8% stop 1.02x,
+# middle pure base, bottom 1.06x darker; pressed: 1.22 / 1.10 / 1.06 / 1.18.
+KEY_GRAD_STOPS = (0.0, 0.08, 0.55, 0.93, 1.0)
+KEY_WHITE_FACTORS = (1.12, 1.02, 1.00, 1.06, 1.18)  # darkening factors
+KEY_WHITE_FACTORS_PRESSED = (1.22, 1.10, 1.06, 1.06, 1.18)
+# Black-key gradient stops (Noteahead lighter() over base #0B0D11 -> luminance
+# lifted #333 top, #000 base, #111 bottom edge); pressed: #505050 top (JDXI 26-27).
+COL_KEY_B_STOP_TOP = QColor("#333333")
+COL_KEY_B_STOP_MID = QColor("#000000")
+COL_KEY_B_STOP_BOT = QColor("#111111")
+COL_KEY_B_STOP_TOP_P = QColor("#505050")
+COL_KEY_B_STOP_MID_P = QColor("#282828")
+COL_KEY_B_STOP_BOT_P = QColor("#181818")
+KEY_SEAM_DARK = QColor("#5F5F5F")                   # white-key seam pair (Noteahead)
+KEY_SEAM_LIGHT = QColor(255, 255, 255, 153)         # 1px white at alpha 0.6
+COL_KEY_STROKE = QColor(60, 60, 60)                 # JDXI key.py:46 1px border
+COL_KEY_PRESS_BAR = QColor(255, 0, 0, 100)          # JDXI key.py:41-44 4px red bar
+COL_BLACK_SHADOW = QColor(0, 0, 0, 77)              # black-key cast shadow (alpha .3)
+COL_KEY_SPEC = QColor(255, 255, 255, 36)            # black-key specular line (alpha .14)
+BLACK_KEY_WIDTH_RATIO = 0.62                        # audio-ui piano.ts BLACK_KEY_WIDTH
+                                                    # (0.65 there; 0.62 per design table)
+BLACK_KEY_DEPTH = 0.62                              # black key height = row_h * 0.62
 # v2 full note-name labels (design 12.2: white keys letter+octave, black keys
 # C#4 style at ~0.75x font, brightened gray on the black background)
 SHOW_BLACK_LABELS = True
@@ -82,7 +106,9 @@ PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 COL_KEY_TEXT_W = QColor("#2E3238")                  # label on white keys (dark, v3 13.5-4)
 COL_KEY_TEXT_B = QColor("#9AA0AA")                  # label on black keys (brightened gray)
 # v3 P9 (design 13.6): C(do) key light-red dot + ruler beat numbers
-COL_C_DOT = QColor("#D96A6A")                       # light-red dot on every C key
+# v4 F3 (design.md 14.3): dot radius 3 -> 4, color -> #E05A4E, +1px deep outline
+COL_C_DOT = QColor("#E05A4E")
+COL_C_DOT_EDGE = QColor("#7A2E28")
 COL_BEAT_NUM = QColor("#6B7078")                    # ruler beat numbers 2/3/4
 
 
@@ -100,6 +126,8 @@ class RollView(QWidget):
     viewportChanged = Signal()       # scroll/zoom/size moved (scrollbar pane syncs)
     gridTarget = Signal(int)         # keys 1-6: request grid index (design 12.5)
     snapChanged = Signal(bool)       # ~ toggles snap (design 12.5)
+    statusMessage = Signal(str)      # v4 F5: split rejection / tool hints
+    toolChanged = Signal(str)        # v4 F5: F1-F4 key path -> toolbar sync
 
     def __init__(self, engine: Engine, parent=None):
         super().__init__(parent)
@@ -108,7 +136,7 @@ class RollView(QWidget):
         self.scroll_x = 0.0
         self.scroll_y = 0.0
         self.selection = set()
-        self.tool = "select"          # "select" | "paint"
+        self.tool = "select"          # "select" | "paint" | "erase" | "split" (v4 F5)
         self.edit_row = EDIT_ROW_DEFAULT
         self.playhead = None          # tick during audition, else None
         self.paint_velocity = 100
@@ -124,6 +152,7 @@ class RollView(QWidget):
         self._bg = None
         self._bg_key = None
         self._drag = None
+        self._paint_off = None        # v4 F5-6: pitch awaiting preview note-off
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(640, 360)
         self._center_vertically()
@@ -244,6 +273,15 @@ class RollView(QWidget):
     # painting
     # ------------------------------------------------------------------
 
+    def _white_factor(self, f: float, color: QColor) -> QColor:
+        """Noteahead's Qt.darker() translation: multiply each channel by (2 - f)
+        semantics are different; Qt.darker(color, f) = color/f per channel. We
+        keep the darker() direction: f > 1 darkens."""
+        r = max(0, min(255, int(color.red() / f)))
+        g = max(0, min(255, int(color.green() / f)))
+        b = max(0, min(255, int(color.blue() / f)))
+        return QColor(r, g, b)
+
     def _ensure_bg(self) -> None:
         # v2 root-cause fix (design 12.2-2): the cache key must include the
         # scroll position - the keyboard column / row stripes are baked into
@@ -272,53 +310,118 @@ class RollView(QWidget):
             if pitch % 12 == 0:                      # octave C line, bold
                 p.fillRect(QRect(KEY_W, y + RULER_H - self.scroll_y + row_h - 1, w - KEY_W, 2),
                            COL_LINE_C)
-        # keyboard column (v3 P8 realistic keys, design 13.5): the divider
-        # color fills the block gaps; gradients kick in from 20px row height
+        # ------------------------------------------------------------------
+        # keyboard column - v4 F4 (design.md 14.4): JDXI-Editor (MIT) stroke /
+        # press-bar parameters + Noteahead (GPL) numeric gradient translation +
+        # audio-ui (MIT) black-key placement math. Fidelity table in design.
+        # Two passes: whites first, then riding (overlapping) black keys.
+        # ------------------------------------------------------------------
         p.fillRect(QRect(0, RULER_H, KEY_W, h - RULER_H), COL_KEY_DIVIDER)
         grad = row_h >= 20
+        # pass 1: white keys (the base layer)
         for row in range(N_ROWS):
             pitch = TOP_PITCH - row
             y = RULER_H + row * row_h - self.scroll_y
             if y > h or y + row_h < RULER_H:
                 continue
             black = _is_black(pitch)
-            block = QRect(2, y + 1, KEY_W - 6, row_h - 2)
-            if grad:                                  # vertical gradient per row
+            if black:
+                continue                             # black keys ride in pass 2
+            block = QRect(0, y, KEY_W - 4, row_h)
+            pressed = pitch == self.pressed_pitch
+            if grad:                                 # 4-stop white gradient (Noteahead)
                 g = QLinearGradient(0, block.top(), 0, block.bottom())
-                if black:
-                    g.setColorAt(0.0, COL_KEY_B_TOP)
-                    g.setColorAt(1.0, COL_KEY_BLACK)
-                else:
-                    g.setColorAt(0.0, COL_KEY_W_TOP)
-                    g.setColorAt(1.0, COL_KEY_W_BOT)
+                factors = KEY_WHITE_FACTORS_PRESSED if pressed else KEY_WHITE_FACTORS
+                for pos, f in zip(KEY_GRAD_STOPS, factors):
+                    g.setColorAt(pos, self._white_factor(f, COL_KEY_WHITE))
                 p.fillRect(block, QBrush(g))
-                if black:                             # top 1px highlight
-                    p.fillRect(QRect(block.left(), block.top(),
-                                     block.width(), 1), COL_KEY_B_HL)
-                else:                                 # bottom 1px shadow
-                    p.fillRect(QRect(block.left(), block.bottom(),
-                                     block.width(), 1), COL_KEY_W_SHADOW)
-            else:                                     # small rows: flat fallback
-                p.fillRect(block, COL_KEY_BLACK if black else COL_KEY_WHITE)
-            if 48 <= pitch <= 72:                    # C3..C5 accent outline
+                # seam pair at the left edge (between neighbouring whites)
+                if row < N_ROWS - 1 and TOP_PITCH - row - 1 >= BOT_PITCH \
+                        and not _is_black(pitch - 1):
+                    p.fillRect(QRect(block.left(), y, 1, row_h), KEY_SEAM_DARK)
+                    p.fillRect(QRect(block.left() + 1, y, 1, row_h), KEY_SEAM_LIGHT)
+            else:                                    # small rows: flat fallback
+                p.fillRect(block, COL_KEY_WHITE)
+            # 1px key stroke (JDXI key.py:46)
+            p.setPen(QPen(COL_KEY_STROKE, 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(block.adjusted(0, 0, -1, -1))
+            if 48 <= pitch <= 72 and pitch % 12 != 0:
+                # C3..C5 accent outline, skipping C - the red dot owns C keys
+                # now (v4 F3: same-key double marking was the visibility bug)
                 p.setPen(QPen(COL_KEY_ACCENT, 1))
                 p.setBrush(Qt.NoBrush)
-                p.drawRect(block)
-            if pitch % 12 == 0:                      # v3 P9: light-red dot on C(do)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(COL_C_DOT))
-                p.drawEllipse(QPoint(10, y + row_h // 2), 3, 3)
+                p.drawRect(block.adjusted(1, 1, -2, -2))
             label = f"{PITCH_NAMES[pitch % 12]}{pitch // 12 - 1}"
-            if not black:                            # every white key: letter + octave
+            p.setPen(COL_KEY_TEXT_W)
+            p.setFont(QFont("Segoe UI", 8))
+            p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
+                       label)
+        # pass 2: riding black keys (audio-ui placement: centered on the
+        # boundary between their two neighbouring white keys). Row model is
+        # one row per pitch, so a black key is drawn as a narrower block
+        # centered over the seam with the white key ABOVE it (lower pitch).
+        for row in range(N_ROWS):
+            pitch = TOP_PITCH - row
+            y = RULER_H + row * row_h - self.scroll_y
+            if y > h or y + row_h < RULER_H:
+                continue
+            if not _is_black(pitch):
+                continue
+            pressed = pitch == self.pressed_pitch
+            if grad:
+                # riding geometry: width 0.62 of the white key, height 0.62 of
+                # the row, hugging the boundary toward the white key below
+                bw = max(8, int((KEY_W - 4) * BLACK_KEY_WIDTH_RATIO))
+                bh = max(6, int(row_h * BLACK_KEY_DEPTH))
+                bx = (KEY_W - 4 - bw) // 2           # centered in the column
+                by = y                                # top edge = boundary line
+                # cast shadow under the black key (alpha .3, Noteahead)
+                p.fillRect(QRect(bx + 1, by + bh, bw, max(1, row_h // 8)),
+                           COL_BLACK_SHADOW)
+                brect = QRect(bx, by, bw, bh)
+                g = QLinearGradient(0, brect.top(), 0, brect.bottom())
+                if pressed:                          # JDXI pressed top #505050
+                    g.setColorAt(0.0, COL_KEY_B_STOP_TOP_P)
+                    g.setColorAt(0.45, COL_KEY_B_STOP_MID_P)
+                    g.setColorAt(0.82, COL_KEY_B_STOP_MID_P)
+                    g.setColorAt(1.0, COL_KEY_B_STOP_BOT_P)
+                else:                                # Noteahead black stops
+                    g.setColorAt(0.0, COL_KEY_B_STOP_TOP)
+                    g.setColorAt(0.45, COL_KEY_B_STOP_MID)
+                    g.setColorAt(0.82, COL_KEY_B_STOP_MID)
+                    g.setColorAt(1.0, COL_KEY_B_STOP_BOT)
+                p.fillRect(brect, QBrush(g))
+                # specular line along the back edge (alpha .14)
+                p.fillRect(QRect(bx + 2, by + 1, bw - 4, 1), COL_KEY_SPEC)
+                p.setPen(QPen(COL_KEY_STROKE, 1))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(brect.adjusted(0, 0, -1, -1))
+                if SHOW_BLACK_LABELS and row_h >= 14:
+                    p.setPen(COL_KEY_TEXT_B)
+                    p.setFont(QFont("Segoe UI", 6))
+                    p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
+                               f"{PITCH_NAMES[pitch % 12]}{pitch // 12 - 1}")
+            else:                                    # small rows: full-row block
+                block = QRect(2, y + 1, KEY_W - 6, row_h - 2)
+                p.fillRect(block, COL_KEY_BLACK)
+        # C-key finishing pass: red dot (v4 F3) + octave labels on the whites.
+        # Drawn last so nothing can cover the dot (F3 root cause: draw order).
+        for row in range(N_ROWS):
+            pitch = TOP_PITCH - row
+            y = RULER_H + row * row_h - self.scroll_y
+            if y > h or y + row_h < RULER_H:
+                continue
+            if pitch % 12 == 0:
+                p.setPen(QPen(COL_C_DOT_EDGE, 1))    # 1px deep outline
+                p.setBrush(QBrush(COL_C_DOT))
+                p.drawEllipse(QPoint(10, y + row_h // 2), 4, 4)
                 p.setPen(COL_KEY_TEXT_W)
                 p.setFont(QFont("Segoe UI", 8))
                 p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
-                           label)
-            elif SHOW_BLACK_LABELS:                  # black keys: C#4 style, 0.75x font
-                p.setPen(COL_KEY_TEXT_B)
-                p.setFont(QFont("Segoe UI", 6))
-                p.drawText(QRect(0, y, KEY_W - 8, row_h), Qt.AlignRight | Qt.AlignVCenter,
-                           label)
+                           f"{PITCH_NAMES[pitch % 12]}{pitch // 12 - 1}")
+        # F6-1 (design.md 14.6): keyboard-column right edge divider, baked in
+        p.fillRect(QRect(KEY_W - 1, RULER_H, 1, h - RULER_H), COL_BAR)
         p.end()
         self._bg = pm
         self._bg_key = key
@@ -382,11 +485,15 @@ class RollView(QWidget):
             p.fillRect(QRect(int(px), RULER_H, 2, h - RULER_H), COL_NOTE_BORDER)
 
         # pressed-key overlay (v3 P8, design 13.5-3): drawn in paintEvent, never
-        # into the cached background, so it cannot invalidate the pixmap
+        # into the cached background, so it cannot invalidate the pixmap.
+        # v4 F4: JDXI key.py:41-44 - the key face colors through and a 4px red
+        # bar sits at the key's bottom edge (paintEvent overlay + bg both).
         if self.pressed_pitch is not None:
             py = self.pitch_to_y(self.pressed_pitch)
             if py + self.row_h > RULER_H and py < h:
                 p.fillRect(QRect(2, int(py) + 1, KEY_W - 6, self.row_h - 2), COL_PRESSED)
+                p.fillRect(QRect(2, int(py) + self.row_h - 5, KEY_W - 6, 4),
+                           COL_KEY_PRESS_BAR)
 
         # drag preview (move/resize ghosts already drawn via offset below)
         if self._drag and self._drag["kind"] in ("move", "resize"):
@@ -429,7 +536,9 @@ class RollView(QWidget):
                     p.drawText(QRect(int(bx) + 3, 2, 24, RULER_H - 8),
                                Qt.AlignLeft | Qt.AlignVCenter, f"{beat + 1}")
             bar += 1
-        p.fillRect(QRect(0, RULER_H - 1, KEY_W, 1), COL_BAR)
+        # F6-2 (design.md 14.6): ruler bottom edge - full width (was keyboard
+        # column only), a clear boundary between the ruler and the grid
+        p.fillRect(QRect(0, RULER_H - 1, w, 1), COL_BAR)
         p.end()
 
     def _paint_note(self, p: QPainter, rect: QRectF, selected: bool, ghost: bool) -> None:
@@ -478,6 +587,12 @@ class RollView(QWidget):
         return QRect(QPoint(int(min(x0, x1)), int(min(y0, y1))),
                      QPoint(int(max(x0, x1)), int(max(y0, y1)))).normalized()
 
+    def _prune_selection(self) -> None:
+        """v4 F5-7 (design.md 14.5-7): drop stale tuples left by engine-side
+        replacement (step-commit replacing the dragged note by value, undo,
+        phone edits). One distillation on every opPerformed path."""
+        self.selection = {n for n in self.selection if n in self.engine.notes}
+
     def mousePressEvent(self, ev) -> None:  # noqa: N802
         x, y = ev.position().x(), ev.position().y()
         g = self.engine
@@ -500,13 +615,41 @@ class RollView(QWidget):
                 note = (start, pitch, self.paint_velocity, g.grid_len())
                 if note not in g.notes:
                     g.add_note(start, pitch, self.paint_velocity, g.grid_len())
-                    self.opPerformed.emit("paint")
+                    # v4 F5-6: audible feedback on the painted pitch (GS-only,
+                    # never requires a phone connection - design 14.7)
+                    self.previewNote.emit(pitch, True)
+                    self._paint_off = pitch            # off at release
                 self._drag = {"kind": "paint"}
+                return
+            if self.tool == "erase":                   # v4 F5: eraser tool
+                note = self._hit_note(x, y)
+                if note is not None:
+                    g.delete_notes([note])
+                    self.selection.discard(note)
+                    self.opPerformed.emit("delete")
+                self._drag = {"kind": "erase"}         # drag deletes along the way
+                return
+            if self.tool == "split":                   # v4 F5: scissors tool
+                note = self._hit_note(x, y)
+                if note is not None:
+                    at = self._snap(int(self.x_to_tick(x)))
+                    start, _p, _v, ln = note
+                    at = max(start + 1, min(start + ln - 1, at))
+                    res = g.split_note(note, at)
+                    if res is None:
+                        self.statusMessage.emit(
+                            "分割点太靠边(两侧各需至少一格)")
+                    else:
+                        self.selection = {res[0], res[1]}
+                    self.opPerformed.emit("split")
                 return
             note = self._hit_note(x, y)
             if note is not None:                       # select / move / resize
-                if ev.modifiers() & Qt.ControlModifier:
+                mods = ev.modifiers()
+                if mods & Qt.ControlModifier:          # Ctrl = symmetric difference
                     self.selection.symmetric_difference_update({note})
+                elif mods & Qt.ShiftModifier:          # v4 F5-4: Shift = add
+                    self.selection.add(note)
                 else:
                     self.selection = {note}
                 near_edge = self.tick_to_x(note[0] + note[3]) - x <= 6
@@ -515,11 +658,12 @@ class RollView(QWidget):
                               "start": (x, y), "orig": orig,
                               "preview": dict(orig), "moved": False}
             else:                                      # locate or rubber band
-                if not (ev.modifiers() & Qt.ControlModifier):
+                if not (ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
                     self.selection.clear()
                 g.set_cursor_tick(int(self.x_to_tick(x)))
                 self._drag = {"kind": "rubber", "start": (x, y), "cur": (x, y)}
             self.follow_cursor()
+            self._prune_selection()
             self.opPerformed.emit("locate")
         elif ev.button() == Qt.RightButton:
             note = self._hit_note(x, y)
@@ -560,10 +704,23 @@ class RollView(QWidget):
                 self.engine.add_note(start, pitch, self.paint_velocity, self.engine.grid_len())
                 self.opPerformed.emit("paint")
             return
+        if d["kind"] == "erase":                   # v4 F5: eraser drag deletes along
+            note = self._hit_note(x, y)
+            if note is not None:
+                self.engine.delete_notes([note])
+                self.selection.discard(note)
+                self.opPerformed.emit("delete")
+            self.update()
+            return
         g = self.engine.grid_len()
         d_ticks = (x - d["start"][0]) / self.ppt()
         d_pitch = -int(round((y - d["start"][1]) / self.row_h))
         if d["kind"] == "move":
+            # v4 F5-5: below the drag threshold nothing happens (no preview,
+            # no moved flag) - a plain click must not jiggle notes
+            if not d["moved"] and abs(x - d["start"][0]) + abs(y - d["start"][1]) \
+                    < QApplication.startDragDistance():
+                return
             if not (ev.modifiers() & Qt.AltModifier):   # Alt = temporary no-snap
                 d_ticks = int(round(d_ticks / g)) * g
             else:
@@ -577,6 +734,9 @@ class RollView(QWidget):
             d["delta"] = (int(d_ticks), d_pitch)
             d["moved"] = True
         elif d["kind"] == "resize":
+            if not d["moved"] and abs(x - d["start"][0]) + abs(y - d["start"][1]) \
+                    < QApplication.startDragDistance():
+                return
             d["preview"] = {}
             for orig in d["orig"]:
                 s, p_, v, ln = orig
@@ -593,6 +753,15 @@ class RollView(QWidget):
         if d["kind"] == "preview":
             self.previewNote.emit(d["pitch"], False)
             self.pressed_pitch = None                 # v3 P8: overlay released
+            self.update()
+            return
+        if d["kind"] == "paint":                      # v4 F5-6: preview note off
+            if self._paint_off is not None:
+                self.previewNote.emit(self._paint_off, False)
+                self._paint_off = None
+            self.update()
+            return
+        if d["kind"] == "erase":                      # v4 F5: drag erase done
             self.update()
             return
         if d["kind"] == "rubdel":
@@ -615,6 +784,7 @@ class RollView(QWidget):
                     if new:
                         self.selection = {new} if len(d["orig"]) == 1 else self.selection
             self.opPerformed.emit("resize")
+        self._prune_selection()               # v4 F5-7: drop engine-replaced tuples
         self.update()
 
     def _notes_in_rect(self, rect: QRect):
@@ -631,6 +801,9 @@ class RollView(QWidget):
     # ------------------------------------------------------------------
 
     def wheelEvent(self, ev) -> None:  # noqa: N802
+        # v4 F6 (design.md 14.6): plain wheel = vertical (user=True pauses the
+        # vertical auto-follow until the next data/cursor change); Shift+wheel
+        # = horizontal (the old plain-wheel behavior), Ctrl+wheel = zoom (kept)
         d = ev.angleDelta()
         mods = ev.modifiers()
         if mods & Qt.ControlModifier:                       # zoom at pointer
@@ -639,10 +812,11 @@ class RollView(QWidget):
             factor = 1.15 if d.y() > 0 else 1 / 1.15
             self.zoom = max(ZOOM_MIN, min(ZOOM_MAX, self.zoom * factor))
             self.set_scroll_x(anchor_tick * self.ppt() - (x - KEY_W))
-        elif mods & Qt.ShiftModifier:                       # vertical (manual: pauses follow)
-            self.set_scroll_y(self.scroll_y - int(d.y() / 120 * 3 * self.row_h), user=True)
-        else:                                               # horizontal
+        elif mods & Qt.ShiftModifier:                       # horizontal (tilt aware)
             self.set_scroll_x(self.scroll_x + (d.y() + d.x()) / 120 * 60)
+        else:                                               # vertical (pauses follow)
+            self.set_scroll_y(self.scroll_y - int(d.y() / 120 * 3 * self.row_h),
+                              user=True)
         self.update()
 
     def keyPressEvent(self, ev) -> None:  # noqa: N802
@@ -678,8 +852,16 @@ class RollView(QWidget):
             self.snapChanged.emit(self.snap)
         elif k == Qt.Key_F1:
             self.tool = "select"
+            self.toolChanged.emit("select")
         elif k == Qt.Key_F2:
             self.tool = "paint"
+            self.toolChanged.emit("paint")
+        elif k == Qt.Key_F3:                  # v4 F5: eraser tool
+            self.tool = "erase"
+            self.toolChanged.emit("erase")
+        elif k == Qt.Key_F4:                  # v4 F5: scissors tool
+            self.tool = "split"
+            self.toolChanged.emit("split")
         elif k == Qt.Key_Left:
             g.set_cursor_tick(g.cursor - g.grid_len())
             self.follow_cursor()                            # pure nav: no follow reset (12.2-4)

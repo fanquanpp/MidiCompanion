@@ -322,6 +322,28 @@ class Engine:
             self._push_undo(added=moved_new, removed=moved_old, moves_cursor=False)
         return moved_new
 
+    def split_note(self, note, at_tick: int) -> tuple | None:
+        """v4 F5 (design.md 14.5-1) 分割工具:一音切为二(切点吸附由调用方做)。
+
+        切点合法性:note ∈ self.notes 且
+        start + min_len < at_tick < start + len - min_len(min_len = 格长,
+        两侧各保底一格)。合法 → 删旧音、落左右两半(同音高/力度),
+        **单条 undo 原子项**(一次 Ctrl+Z 整体还原,redo 回到两半)。
+        不合法(切点太靠边 / 音符不足两格 / note 不在库)返回 None,
+        调用方状态栏提示,不弹窗。切分不动光标(moves_cursor=False)。"""
+        if note not in self.notes:
+            return None
+        start, pitch, vel, ln = note
+        min_len = self.grid_len()
+        if not (start + min_len < at_tick < start + ln - min_len):
+            return None
+        left = (int(start), int(pitch), int(vel), int(at_tick - start))
+        right = (int(at_tick), int(pitch), int(vel), int(start + ln - at_tick))
+        self.notes.remove(note)
+        self.notes.extend([left, right])
+        self._push_undo(added=[left, right], removed=[note], moves_cursor=False)
+        return (left, right)
+
     def resize_note(self, note, new_len: int) -> tuple | None:
         """拖右缘改长(吸附由调用方做)。旧音符消失,替换者入 undo。"""
         if note not in self.notes or new_len <= 0:

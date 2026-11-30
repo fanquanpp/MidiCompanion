@@ -56,10 +56,12 @@ AUDITION_TICK_MS = 10
 AUDITION_TAIL_MS = 300
 
 TOOLBAR_QSS = """
-QToolBar { background: #23262B; border: none; padding: 5px 6px; spacing: 4px; }
+QToolBar { background: #23262B; border: none; padding: 5px 6px; spacing: 4px;
+    border-bottom: 1px solid #3A3F46; }
 QToolButton { background: #2E3238; color: #C8CDD6; border: 1px solid #3A3F46;
-    border-radius: 4px; min-height: 28px; max-height: 28px; min-width: 52px;
-    padding: 0 10px; }
+    border-radius: 4px; min-height: 28px; max-height: 28px; min-width: 44px;
+    padding: 0 8px; }
+QToolButton[iconBtn="true"] { min-width: 28px; padding: 0 4px; }
 QToolButton:hover { background: #3A4048; border-color: #5B8DEF; }
 QToolButton:pressed { background: #34528E; }
 QToolButton:checked { background: #34528E; border-color: #5B8DEF; color: #FFFFFF; }
@@ -398,6 +400,9 @@ class MainWindow(QMainWindow):
     def __init__(self, winmm_enabled: bool = True, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"MidiCompanion v{APP_VERSION}")
+        # v4 F1 (design 14.1-3): hard minimum width BEFORE the initial resize
+        # so no window width can clip the fixed two-row toolbar's right end.
+        self.setMinimumWidth(1280)
         self.resize(1280, 760)
         self._hb_fail_streak = 0            # consecutive heartbeat failures (12.1-R9-M2)
 
@@ -423,11 +428,16 @@ class MainWindow(QMainWindow):
         self.roll.previewNote.connect(self._preview_note)
         self.roll.gridTarget.connect(self._on_grid_combo)
         self.roll.snapChanged.connect(self._on_snap_changed)
+        self.roll.statusMessage.connect(
+            lambda msg: self.statusBar().showMessage(msg, 3000))
+        self.roll.toolChanged.connect(self._set_tool)
 
         # -- toolbar (uniform 28px buttons, X Studio grouping) --------------
         # v3 P10 (design 13.7): every action lives on a QToolButton via
         # setDefaultAction, so the shared QSS (28px height) styles all of
         # them - bare QAction items rendered small/uneven before.
+        # v4 F1 (design 14.1): fixed two rows (no dynamic wrap/collapse) +
+        # setMinimumWidth(1280) so no width can clip the rightmost controls.
         tb = self.toolbar = self.addToolBar("main")
         tb.setMovable(False)
         tb.setFixedHeight(42)
@@ -467,69 +477,121 @@ class MainWindow(QMainWindow):
         act_home = QAction("⏮", self)
         act_home.setToolTip("光标回开头(tick 0)")
         act_home.triggered.connect(lambda: self._cursor_op(3))
-        tb.addWidget(_tool_button("", action=act_home))
+        tb.addWidget(_tool_button("", action=act_home, icon=True))
         act_cur_left = QAction("◀", self)
         act_cur_left.setToolTip("光标左移一格")
         act_cur_left.triggered.connect(lambda: self._cursor_op(1))
-        tb.addWidget(_tool_button("", action=act_cur_left))
+        tb.addWidget(_tool_button("", action=act_cur_left, icon=True))
         act_cur_right = QAction("▶", self)
         act_cur_right.setToolTip("光标右移一格")
         act_cur_right.triggered.connect(lambda: self._cursor_op(2))
-        tb.addWidget(_tool_button("", action=act_cur_right))
+        tb.addWidget(_tool_button("", action=act_cur_right, icon=True))
+
+        # ---- row 2 (v4 F1: 监听/视图/参数/工具/导出) -----------------------
+        self.addToolBarBreak()
+        tb2 = self.toolbar2 = self.addToolBar("edit")
+        tb2.setMovable(False)
+        tb2.setFixedHeight(40)
+        tb2.setStyleSheet(TOOLBAR_QSS)
 
         self.btn_monitor = _tool_button("监听", checkable=True)
         self.btn_monitor.setToolTip(
             "实时监听:手机任意通道音符/延音(CC64)不等提交,直通 GS Wavetable(独占)")
         self.btn_monitor.toggled.connect(self._toggle_monitor)
-        tb.addWidget(self.btn_monitor)
+        tb2.addWidget(self.btn_monitor)
         self.btn_audition = _tool_button("试听", checkable=True)
         self.btn_audition.setToolTip("从头试听已录入音符(Enter 同效)")
         self.btn_audition.clicked.connect(self._toggle_audition)
-        tb.addWidget(self.btn_audition)
-        tb.addSeparator()
+        tb2.addWidget(self.btn_audition)
+        tb2.addSeparator()
 
         # v3 P7: visible-octave zoom for the keyboard rows (design 13.4)
-        tb.addWidget(_make_label("琴键"))
+        tb2.addWidget(_make_label("琴键"))
         self.combo_keys = QComboBox()
         for n in (1, 2, 3, 4):
             self.combo_keys.addItem(f"{n} 个八度")
         self.combo_keys.setCurrentIndex(1)              # default 2 octaves
         self.combo_keys.currentIndexChanged.connect(self._on_keys_zoom)
-        tb.addWidget(self.combo_keys)
+        tb2.addWidget(self.combo_keys)
         act_focus = QAction("聚焦", self)
         act_focus.setToolTip("视图居中到选中音符(或光标/编辑行)区域")
         act_focus.triggered.connect(self.roll.focus_content)
-        tb.addWidget(_tool_button("", action=act_focus))
+        tb2.addWidget(_tool_button("", action=act_focus))
 
-        tb.addWidget(_make_label("网格"))
+        tb2.addWidget(_make_label("网格"))
         self.combo_grid = QComboBox()
         for i in range(len(GRIDS)):
             self.combo_grid.addItem(_grid_label(i))
         self.combo_grid.setCurrentIndex(engine_mod.DEFAULT_GRID_INDEX)
         self.combo_grid.currentIndexChanged.connect(self._on_grid_combo)
-        tb.addWidget(self.combo_grid)
+        tb2.addWidget(self.combo_grid)
 
-        tb.addWidget(_make_label("BPM"))
+        tb2.addWidget(_make_label("BPM"))
         self.spin_bpm = QSpinBox()
         self.spin_bpm.setRange(engine_mod.MIN_BPM, engine_mod.MAX_BPM)
         self.spin_bpm.setValue(engine_mod.DEFAULT_BPM)
         self.spin_bpm.valueChanged.connect(self._on_bpm_changed)
-        tb.addWidget(self.spin_bpm)
-        tb.addWidget(_make_label("拍号 4/4"))
-        tb.addSeparator()
+        tb2.addWidget(self.spin_bpm)
+        # v4 F1 (design 14.1-5): time signature as a combo (was a static
+        # "拍号 4/4" QLabel). 4/4 is the only export/backing value today;
+        # the combo carries the label without spending extra width.
+        self.combo_time = QComboBox()
+        self.combo_time.addItem("4/4")
+        self.combo_time.setToolTip("拍号(当前固定 4/4,仅导出 meta 用)")
+        tb2.addWidget(self.combo_time)
+        tb2.addSeparator()
+
+        # v4 F5 (design 14.5-3): the four editor tools as mutually exclusive
+        # checkable buttons (X Studio toolbar layout). Shortcuts F1/F2 kept,
+        # F3 = eraser, F4 = scissors (grep-verified unoccupied).
+        from PySide6.QtGui import QActionGroup
+        self._tool_group = QActionGroup(self)
+        self._tool_group.setExclusive(True)
+        self.act_tool_select = QAction("选中", self)
+        self.act_tool_select.setCheckable(True)
+        self.act_tool_select.setChecked(True)
+        self.act_tool_select.setShortcut("F1")
+        self.act_tool_select.setToolTip(
+            "选中工具:点选/框选音符,Ctrl 对称差、Shift 加选,拖动移动/右缘改长")
+        self.act_tool_select.triggered.connect(lambda: self._set_tool("select"))
+        self.act_tool_paint = QAction("画笔", self)
+        self.act_tool_paint.setCheckable(True)
+        self.act_tool_paint.setShortcut("F2")
+        self.act_tool_paint.setToolTip("画笔工具:点击/拖拽放置音符(落音有声)")
+        self.act_tool_paint.triggered.connect(lambda: self._set_tool("paint"))
+        self.act_tool_erase = QAction("橡皮", self)
+        self.act_tool_erase.setCheckable(True)
+        self.act_tool_erase.setShortcut("F3")
+        self.act_tool_erase.setToolTip("橡皮工具:点击/拖拽删除音符")
+        self.act_tool_erase.triggered.connect(lambda: self._set_tool("erase"))
+        self.act_tool_split = QAction("分割", self)
+        self.act_tool_split.setCheckable(True)
+        self.act_tool_split.setShortcut("F4")
+        self.act_tool_split.setToolTip("分割工具:点击音符一分为二(两侧各保底一格)")
+        self.act_tool_split.triggered.connect(lambda: self._set_tool("split"))
+        for act in (self.act_tool_select, self.act_tool_paint,
+                    self.act_tool_erase, self.act_tool_split):
+            self._tool_group.addAction(act)
+            tb2.addWidget(_tool_button("", action=act, icon=True))
+        tb2.addSeparator()
 
         act_export = QAction("导出 MID", self)
         act_export.triggered.connect(self._export_mid)
-        tb.addWidget(_tool_button("", action=act_export))
+        tb2.addWidget(_tool_button("", action=act_export))
         # v3 P11 (design 13.8): Phase A converter + literal-name txt export
         act_export_jp = QAction("导出简谱", self)
         act_export_jp.setToolTip("导出数字简谱 txt(jianpu-ly 语法;"
                                  "转 PDF 需自装 LilyPond)")
         act_export_jp.triggered.connect(self._export_jianpu)
-        tb.addWidget(_tool_button("", action=act_export_jp))
+        tb2.addWidget(_tool_button("", action=act_export_jp))
 
+        # v4 F1 (design 14.1-4 fallback ②, applied after the real-screen
+        # PrintWindow check showed lbl_phone clipped at the 1280 minimum:
+        # row-2 sizeHint measured 1331 > 1280): the phone status label lives
+        # in the statusBar as a permanent widget (lbl_udp precedent,
+        # app.py:601) instead of the toolbar, so no window width clips it.
         self.lbl_phone = _make_label("手机:-- ")
-        tb.addWidget(self.lbl_phone)
+        self.statusBar().addPermanentWidget(self.lbl_phone)
 
         # -- MIDI I/O + UDP --------------------------------------------------
         self.io = MidiIO(self._route_message, self._on_device_change)
@@ -575,11 +637,29 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_roll_op(self, _what: str) -> None:
+        # v4 F5-7 (design.md 14.5-7): every opPerformed path distills the
+        # selection against the live engine notes (drag replace, undo, split)
+        self.roll._prune_selection()
         self._sync_enabled_state()
 
     def _sync_enabled_state(self) -> None:
         self.act_undo.setEnabled(self.engine.can_undo())
         self.act_redo.setEnabled(self.engine.can_redo())
+
+    def _set_tool(self, tool: str) -> None:
+        """v4 F5-3 (design.md 14.5-3): the toolbar's four editor-tool buttons
+        are the single source of truth - a tool change from any path (button
+        click, F1-F4 key, QActionGroup exclusive check) lands here and syncs
+        roll.tool; the roll's F-keys update the actions via _on_roll_tool."""
+        self.roll.tool = tool
+        for act, name in ((self.act_tool_select, "select"),
+                          (self.act_tool_paint, "paint"),
+                          (self.act_tool_erase, "erase"),
+                          (self.act_tool_split, "split")):
+            if act.isChecked() != (name == tool):
+                act.blockSignals(True)          # avoid re-entering triggered
+                act.setChecked(name == tool)
+                act.blockSignals(False)
 
     def _undo(self) -> None:
         if self.engine.undo():
@@ -1103,15 +1183,20 @@ def _make_label(text: str) -> QLabel:
     return lbl
 
 
-def _tool_button(text: str, checkable: bool = False, action: QAction = None) -> QToolButton:
+def _tool_button(text: str, checkable: bool = False, action: QAction = None,
+                 icon: bool = False) -> QToolButton:
     """Uniform toolbar button (design 12.2-6 / 13.7): fixed 28px height via
     QSS, hover/checked states from the shared stylesheet. With action= the
     QAction rides on setDefaultAction so shortcut/triggered/disabled wiring
-    is preserved while the button picks up the uniform rendering."""
+    is preserved while the button picks up the uniform rendering. icon=True
+    (v4 F1, design 14.1-2) applies the narrow QToolButton[iconBtn="true"]
+    rule: min-width 28 / padding 0 4px, for symbol-only buttons."""
     btn = QToolButton()
     btn.setText(text)
     btn.setCheckable(checkable)
     btn.setCursor(Qt.PointingHandCursor)
+    if icon:
+        btn.setProperty("iconBtn", True)
     if action is not None:
         btn.setDefaultAction(action)
         btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -1147,6 +1232,35 @@ def run_smoke() -> int:
 
     def _exercise() -> None:
         roll = win.roll
+        # v4 F1 (design 14.1-3): minimum width clamp - resize below 1280 must
+        # be clamped so the fixed two-row toolbar can never be clipped
+        win.resize(700, 380)
+        assert win.width() >= 1280, f"min-width clamp failed: {win.width()}"
+        win.resize(1600, 1000)
+        # v4 F1 (design 14.1-4) hard gate: every child of both toolbar rows
+        # must end inside the toolbar width (nothing clipped at the right end)
+        for tbar in (win.toolbar, win.toolbar2):
+            from PySide6.QtWidgets import QWidget as _QW
+            for child in tbar.findChildren(_QW):
+                if child.parent() is tbar and child.isVisible():
+                    assert child.geometry().right() <= tbar.width() - 4, \
+                        f"{child.__class__.__name__} '{child.objectName()}' " \
+                        f"clipped: right {child.geometry().right()} > " \
+                        f"{tbar.width() - 4} (toolbar {tbar.width()})"
+        # v4 F5-3: four tool buttons exist, are exclusive, checked -> roll.tool
+        acts = (win.act_tool_select, win.act_tool_paint,
+                win.act_tool_erase, win.act_tool_split)
+        assert sum(1 for a in acts if a.isChecked()) == 1
+        win.act_tool_erase.trigger()
+        assert win.roll.tool == "erase" and win.act_tool_erase.isChecked()
+        win.act_tool_select.trigger()
+        assert win.roll.tool == "select"
+        # F-key path syncs back to the actions (design 14.5-3 two-way sync)
+        roll.tool = "paint"
+        roll.toolChanged.emit("paint")
+        assert win.act_tool_paint.isChecked() and not win.act_tool_erase.isChecked()
+        roll.tool = "select"
+        roll.toolChanged.emit("select")
         # R1-6 follow arbitration: manual vertical scroll sets suppress_follow,
         # rest keeps it (pure-nav rest? no: rest resumes follow), locate keeps
         roll.set_scroll_y(roll.max_scroll_y(), user=True)
@@ -1170,7 +1284,7 @@ def run_smoke() -> int:
         pane = win.roll_pane
         assert pane.vbar.maximum() == roll.max_scroll_y()
         # resize extremes: nothing out of bounds
-        win.resize(700, 380)
+        win.resize(1300, 380)
         win.resize(1600, 1000)
         roll._clamp_scroll()
         assert 0 <= roll.scroll_y <= roll.max_scroll_y()
@@ -1217,6 +1331,18 @@ def run_smoke() -> int:
         score = jianpu.convert(win.roll.engine.sorted_notes(), win.bpm)
         assert score.to_text().startswith("1=C\n4/4\n4=120\n")
         win.roll.engine.delete_notes([n1, n2])
+        # v4 F5 smoke assertions (design 14.5): erase decrements, split undoes
+        a = win.roll.engine.add_note(0, 60, 100, 240)
+        cnt = len(win.roll.engine.notes)
+        win.roll.engine.delete_notes([a])          # erase core path
+        assert len(win.roll.engine.notes) == cnt - 1
+        assert win.roll.engine.undo() and a in win.roll.engine.notes
+        halves = win.roll.engine.split_note(a, 120)
+        assert halves == ((0, 60, 100, 120), (120, 60, 100, 120))
+        assert win.roll.engine.undo() and a in win.roll.engine.notes
+        assert win.roll.engine.redo() and a not in win.roll.engine.notes
+        assert win.roll.engine.undo() and a in win.roll.engine.notes
+        win.roll.engine.delete_notes([a])
         # release order runs without a device (no GS): must not raise
         win._release_gs_sounding()
         app.quit()

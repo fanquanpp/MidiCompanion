@@ -36,7 +36,7 @@ LOG_PATH = os.path.join(BASE_DIR, "companion_log.txt")
 PROJECT_PATH = os.path.join(BASE_DIR, "companion_project.json")
 SELFTEST_MID_PATH = os.path.join(BASE_DIR, "selftest.mid")
 SELFTEST_PROJECT_PATH = os.path.join(BASE_DIR, "selftest_project.json")
-APP_VERSION = "1.2.0"   # v3 (design 13.9): 1.1.0 -> 1.2.0
+APP_VERSION = "1.3.0"   # v4 (design 14.9): 1.2.0 -> 1.3.0
 PROJECT_FORMAT = 1
 EXPORT_DIALOG_DIR = "C:/Users/fanqu/Desktop"
 
@@ -525,6 +525,42 @@ def _t_mouse_edits():
     assert not e.undo()
 
 
+def _t_split_note():
+    """v4 F5 (design.md 14.5-1): split = one atomic undo entry, 4 assertions.
+
+    notes +1 / coverage unchanged / one undo restores / one redo re-splits."""
+    e = Engine(grid_index=5)                     # grid 60 ticks
+    n = e.add_note(0, 60, 100, 240)              # 4 cells
+    assert n == (0, 60, 100, 240)
+    res = e.split_note(n, 120)
+    assert res == ((0, 60, 100, 120), (120, 60, 100, 120))
+    assert len(e.notes) == 2                     # (1) notes count +1
+    cov = sum(ln for _s, _p, _v, ln in e.notes)  # (2) covered duration unchanged
+    assert cov == 240
+    assert e.undo()                              # (3) one undo restores the whole
+    assert e.notes == [(0, 60, 100, 240)]
+    assert e.redo()                              # (4) one redo back to the halves
+    assert sorted(e.notes) == [(0, 60, 100, 120), (120, 60, 100, 120)]
+    # illegal split points return None, no data change, no undo push
+    short = e.add_note(240, 62, 90, 60)          # 1-cell note: nothing to split
+    assert short is not None
+    before = e.sorted_notes()
+    assert e.split_note((0, 60, 100, 120), 60) is None      # at min_len boundary
+    assert e.split_note((0, 60, 100, 120), 120) is None     # right boundary
+    assert e.split_note((999, 60, 100, 120), 1100) is None  # not in the library
+    assert e.split_note(short, 260) is None                 # too short (1 cell)
+    assert e.sorted_notes() == before                        # data untouched
+    # the last undo entry is still the add of `short` (illegal split pushed
+    # nothing): one undo removes it and no split artifact ever appears
+    assert e.undo() and short not in e.notes                 # add of short undone
+    assert e.redo() and e.sorted_notes() == before           # back to pre-check state
+    # cursor untouched (moves_cursor=False, design 6.4 mouse-edit family)
+    e.set_cursor_tick(0)
+    cur = e.cursor
+    e.split_note((0, 60, 100, 120), 90)
+    assert e.cursor == cur
+
+
 def _t_panic_commit():
     e = Engine(grid_index=5)
     assert e.panic_commit() == 0                     # idle panic is a no-op
@@ -853,6 +889,7 @@ def run_selftest() -> int:
         ("rest / undo / redo cursor", _t_rest),
         ("undo redo LIFO + redo clear", _t_undo_redo),
         ("mouse edits undo (cursor untouched)", _t_mouse_edits),
+        ("split note atomic undo (v4 F5)", _t_split_note),
         ("panic commit (CC123 semantics)", _t_panic_commit),
         ("link decode (CC112 domain / unknown CC / pulse)", _t_link_decode),
         ("link heartbeat seq wrap / desync", _t_link_heartbeat_seq),
