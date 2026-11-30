@@ -1,5 +1,33 @@
 # TinyMidiKeys + MidiCompanion 架构设计 v1.0
 
+## 文档地图
+
+| 章节 | 内容 |
+| --- | --- |
+| §1 | 总体架构与目标工作流(USB/WiFi 双传输、X Studio 文件导入工作流) |
+| §2 | 仓库布局(两独立仓库;2.1 TinyMidiKeys / 2.2 MidiCompanion) |
+| §3 | 电脑端技术栈(Python 3.14 + PySide6_Essentials,不引 mido) |
+| §4 | 手机端二次开发范围 |
+| §5 | 协议摘要(全文见 [protocol.md](protocol.md),spec_version 1.2) |
+| §6 | 步进录入引擎(数据模型/和弦窗口 90ms/网格切分) |
+| §7 | 卷帘 UI 规格(roll.py / app.py) |
+| §8 | companion.py 入口契约(--selftest 门禁) |
+| §9 | 缝合与许可出处登记表 |
+| §10-§11 | 实测检查记录 / 风险与未验证项 |
+| §12 | v2 迭代规格(12.5 X Studio 对齐 / 12.6 连接扩展 / 12.7 打包) |
+| §13 | v3 迭代规格(13.2 随身钢琴 / 13.8 简谱导出 / 13.9 协议 v1.2 增量) |
+| §14 | v4 迭代规格(14.1 工具栏 / 14.4 键盘美化缝合 / 14.5 四工具编辑器 / 14.9 发布) |
+
+配套文档:
+
+- 协议规范:[protocol.md](protocol.md)(主本,两仓同步维护)
+- 简谱导出调研:[research/jianpu-export.md](research/jianpu-export.md)
+  (§0 一句话结论:自写纯标准库转换器 + jianpu-ly 可选 PDF 后端)
+- LMMS 二次开发评估:[research/lmms-evaluation.md](research/lmms-evaluation.md)
+  (结论先行:不建议转 LMMS,继续自研)
+- 蓝牙 BLE-MIDI 结论:本文 §12.6
+- 副本:TinyMidiKeys/docs/ 下 design.md / protocol.md 各存一份(同步纪律见下)
+
 > 本文档由架构设计阶段产出,存于 `MidiCompanion/docs/design.md`,并由仓库整理员
 > 复制一份到 `TinyMidiKeys/docs/design.md`。配套协议规范见同目录 `protocol.md`
 > (spec_version 见该文档头部,两仓库同步维护)。**副本同步纪律:TinyMidiKeys/
